@@ -60,6 +60,44 @@ class SqlclProcessTreeTests(unittest.TestCase):
             self.assertFalse((root / "late-write").exists(), "SQLcl descendant continued after timeout")
             self.assertIn("SQLCL_STARTED", (run / "sqlcl-output.log").read_text())
 
+    def test_interrupt_preserves_partial_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            ready = root / "ready"
+            binary = install(root / "bin", f"printf 'RELEASE_STEP_END:x\\n'\ntouch \"{ready.as_posix()}\"\nexec sleep 30\n")
+            environment = {**os.environ, "PATH": str(binary) + os.pathsep + os.environ["PATH"]}
+            run = root / "run"
+            run.mkdir()
+            driver = run / "driver.sql"
+            driver.write_text("EXIT SUCCESS ROLLBACK\n", encoding="utf-8")
+            program = root / "caller.py"
+            program.write_text(
+                "import signal,sys\nfrom pathlib import Path\n"
+                "from scripts.db_targets import Target\nfrom scripts.sqlcl_session import run_sqlcl\n"
+                "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+                "p=Path(sys.argv[1])\n"
+                "run_sqlcl(Target('dev','fake-dev','DEMO','DEMO','test'),p,p.parent,timeout_seconds=30)\n",
+                encoding="utf-8",
+            )
+            repo = Path(__file__).resolve().parents[1]
+            environment["PYTHONPATH"] = str(repo)
+            process = subprocess.Popen([sys.executable, str(program), str(driver)], cwd=repo,
+                                       env=environment, start_new_session=True,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                deadline = time.monotonic() + 20
+                while not ready.exists() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertTrue(ready.exists(), "fake SQLcl never started")
+                process.send_signal(signal.SIGINT)
+                process.wait(timeout=10)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+            self.assertNotEqual(process.returncode, 0)
+            self.assertIn("RELEASE_STEP_END:x", (run / "sqlcl-output.log").read_text(encoding="utf-8"))
+
     def test_termination_of_caller_group_stops_isolated_sqlcl_descendants(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
