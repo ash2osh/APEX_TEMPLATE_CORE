@@ -2112,25 +2112,96 @@ def _bundle_gate(
             "mark one as superseded (supersedes/supersededBy) or remove one copy"
         )
 
-    # 5. the env order gate: every dependency must already have run on this environment (or be deployed)
+    # 4b. ASHARIF 2026-11-30 (review of #45): the same object in a deployed bundle. A deployed bundle never runs
+    # again, so draft-vs-draft links cannot protect it: an older draft snapshot would overwrite production.
+    # A copy that differs from the latest deployed copy must name it in supersedes (one side is enough).
+    if manifest.get("status") != "deployed":
+        for step in steps:
+            if step.section != "code" or step.superseded_by is not None or not step.object_name:
+                continue
+            key = _object_key(step.schema, step.object_type, step.object_name)
+            label = f"{step.schema}.{step.object_name} ({step.object_type})"
+            deployed_copies: list[tuple[str, str, BundleStep]] = []
+            for other_name, (other_manifest, other_steps) in others.items():
+                if other_manifest.get("status") != "deployed":
+                    continue
+                at = str(other_manifest.get("deployedAt") or "")
+                for other in other_steps:
+                    if other.section == "code" and other.superseded_by is None and other.object_name and (
+                        _object_key(other.schema, other.object_type, other.object_name) == key
+                    ):
+                        deployed_copies.append((at, other_name, other))
+            if not deployed_copies:
+                continue
+            at, latest_name, latest = max(deployed_copies, key=lambda item: (item[0], item[1]))
+            if (latest_name, latest.rel_file) in step.supersedes:
+                continue
+            mine_sha, latest_sha = _digest(step), _digest(latest)
+            if mine_sha is not None and mine_sha == latest_sha:
+                note = f"{label} is identical to the deployed copy {latest_name}/{latest.rel_file}"
+                gate.notes.append(note)
+                gate.duplicate_notes.append(note)
+                continue
+            gate.failures.append(
+                f"{label} differs from the latest deployed copy {latest_name}/{latest.rel_file} "
+                f"(deployed {at or 'at an unknown time'}). If {step.rel_file} is the newer version, add this to its "
+                f'code entry: "supersedes": [{{"bundle": "{latest_name}", "file": "{latest.rel_file}"}}]; '
+                "if it is an older snapshot, remove it from this bundle or re-collect it"
+            )
+
+    # 4c. ASHARIF 2026-11-30 (review of #45): a bundle whose release.json cannot be read may hold another copy.
+    # Fail closed when its raw JSON names the same object (or cannot be parsed at all).
+    mine_keys = {
+        _object_key(s.schema, s.object_type, s.object_name): s
+        for s in steps
+        if s.section == "code" and s.superseded_by is None and s.object_name
+    }
+    for name in sorted(unreadable):
+        try:
+            raw = json.loads((repo_root / "releases" / name / "release.json").read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            gate.failures.append(f"releases/{name}/release.json cannot be parsed, so it cannot be checked for duplicates: {exc}")
+            continue
+        if not isinstance(raw, dict) or raw.get("status") == "deployed":
+            continue
+        for entry in raw.get("code") or []:
+            if not isinstance(entry, dict):
+                continue
+            key = _object_key(str(entry.get("schema") or ""), str(entry.get("objectType") or ""), str(entry.get("objectName") or ""))
+            if key in mine_keys:
+                gate.failures.append(
+                    f"releases/{name} (unreadable) also lists {key[0]}.{key[2]} ({key[1]}) in {entry.get('file')}; "
+                    "fix that bundle's release.json so the duplicate check can compare it"
+                )
+
+    # 4d. a superseded step is not applied; the bundle's other steps see whatever version is live.
+    if any(s.superseded_by is not None for s in steps):
+        gate.notes.append(
+            "superseded steps are not applied from this bundle; its other steps compile against whatever version of "
+            "those objects is live (the newer bundle's once it has run). Use 'after' if they need the newer version first"
+        )
+
+    # 5. the env order gate: every 'after' dependency must already have run on this environment (or be deployed).
+    # ASHARIF 2026-11-30 (review of #45): supersedes does not gate a run. A superseded step is never applied, so
+    # the older bundle cannot overwrite the newer copy in either order, and an abandoned draft must not block.
     deps = _dependency_slugs(manifest, steps)
     for dep in _after_names(manifest):
         if dep in unreadable:
             gate.failures.append(f"after names {dep}, but releases/{dep}/release.json is unreadable: {unreadable[dep]}")
         elif dep not in others:
             gate.failures.append(f"after names {dep}, but releases/{dep} does not exist")
-    for dep in deps:
+    for dep in _after_names(manifest):
         if dep not in others or others[dep][0].get("status") == "deployed":
             continue
         dep_dir = repo_root / "releases" / dep
         try:
             recorded = load_state(dep_dir, dep, env)
         except StateError as exc:
-            gate.failures.append(f"{dep} must run on {env} before {slug} (after/supersedes in release.json); {exc}")
+            gate.failures.append(f"{dep} must run on {env} before {slug} (after in release.json); {exc}")
             continue
         if recorded is None:
             gate.failures.append(
-                f"{dep} must run on {env} before {slug} (after/supersedes in release.json); "
+                f"{dep} must run on {env} before {slug} (after in release.json); "
                 f"releases/{dep}/state/{env}.json not found"
             )
 
@@ -2166,6 +2237,29 @@ def _other_bundle_copies(repo_root: Path, slug: str, schema: str, object_type: s
             if other.section == "code" and _object_key(other.schema, other.object_type, other.object_name) == key:
                 found.append((other_name, other.rel_file))
     return found
+
+
+def _latest_deployed_copy(repo_root: Path, slug: str, schema: str, object_type: str, object_name: str) -> tuple[str, str] | None:
+    """ASHARIF 2026-11-30: (bundle, file) of the most recently deployed code entry for the object, if any."""
+    others, _unreadable = _load_other_bundles(repo_root, slug)
+    key = _object_key(schema, object_type, object_name)
+    best: tuple[str, str, str] | None = None
+    for other_name, (other_manifest, other_steps) in others.items():
+        if other_manifest.get("status") != "deployed":
+            continue
+        at = str(other_manifest.get("deployedAt") or "")
+        for other in other_steps:
+            if other.section == "code" and other.superseded_by is None and (
+                _object_key(other.schema, other.object_type, other.object_name) == key
+            ):
+                if best is None or (at, other_name) > (best[0], best[1]):
+                    best = (at, other_name, other.rel_file)
+    return (best[1], best[2]) if best else None
+
+
+def _bundle_is_closed(manifest: Mapping[str, Any], steps: Sequence[BundleStep]) -> bool:
+    """ASHARIF 2026-11-30: a bundle whose every step is superseded and that deploys no app has nothing to run."""
+    return bool(steps) and not manifest.get("apps") and all(s.superseded_by is not None for s in steps)
 
 
 def _topological_order(deps: Mapping[str, Sequence[str]], listed: Mapping[str, int]) -> list[str]:
@@ -2251,7 +2345,10 @@ def cmd_order(repo_root: Path, *, env: str | None, write: bool, fmt: str) -> int
             needs_run = manifest.get("status") != "deployed" and _load_env_state(releases_dir / name, name, "prod") is None
         else:
             needs_run = _load_env_state(releases_dir / name, name, env) is None
-        rows.append({"slug": name, "status": manifest.get("status"), "dependsOn": deps[name], "needsRun": needs_run})
+        status = manifest.get("status")
+        if status != "deployed" and _bundle_is_closed(manifest, loaded[name][1]):
+            status, needs_run = "closed", False  # every step superseded: nothing left to run
+        rows.append({"slug": name, "status": status, "dependsOn": deps[name], "needsRun": needs_run})
     shown = [row for row in rows if row["needsRun"]]
 
     changes: list[str] = []
@@ -3103,6 +3200,14 @@ def cmd_collect(
         print(
             f"WARNING: {schema}.{object_name} ({object_type}) is also in {other_slug}/{other_file} (not deployed); "
             "if both bundles install it, add supersedes/supersededBy to their code entries or remove one copy",
+            file=sys.stderr,
+        )
+    deployed_copy = _latest_deployed_copy(repo_root, slug, schema, object_type, object_name)
+    if deployed_copy is not None:
+        print(
+            f"NOTE: {schema}.{object_name} ({object_type}) was last deployed by {deployed_copy[0]}/{deployed_copy[1]}; "
+            "check and run refuse a different copy until its code entry names it: "
+            f'"supersedes": [{{"bundle": "{deployed_copy[0]}", "file": "{deployed_copy[1]}"}}]',
             file=sys.stderr,
         )
     msg = f"Collected {schema}.{object_name} ({object_type}, mode={mode}) -> releases/{slug}/{rel_entry_file}"

@@ -225,19 +225,10 @@ class SupersedeOrderTests(unittest.TestCase):
         self.assertEqual(plan["apply"], ["02-code/a.sql", "02-code/c.sql"])
         self.assertEqual(plan["superseded"], [{"file": "02-code/b.sql", "by": {"bundle": "rel-new", "file": "02-code/b2.sql"}}])
 
-        self._reset_calls()
+        # Review of #45: supersedes does not gate the run order (the superseded step never applies).
         code, out, err = self._run_cli(["check", "rel-new", "--env", "dev"])
-        self.assertEqual(code, 1, out)
-        self.assertIn(
-            "rel-old must run on dev before rel-new (after/supersedes in release.json); "
-            "releases/rel-old/state/dev.json not found",
-            out,
-        )
-        self.assertEqual(self._read_state().get("calls", []), [], "a gate refusal must not open a database session")
-        code, out, err = self._run_cli(["run", "rel-new", "--env", "dev", "--confirm-target", "DEVDB_UNQ"])
-        self.assertEqual(code, 1)
-        self.assertIn("releases/rel-old/state/dev.json not found", err)
-        self.assertEqual(self._read_state().get("calls", []), [])
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("must run on dev", out)
 
         self._reset_calls()
         code, out, err = self._run_dev("rel-old")
@@ -441,10 +432,26 @@ class SupersedeOrderTests(unittest.TestCase):
         self._bundle("rel-old", [PKG_A])
         broken = self.root / "releases" / "rel-broken"
         broken.mkdir(parents=True)
-        (broken / "release.json").write_text("{not json", encoding="utf-8", newline="\n")
+        # Review of #45: valid JSON that fails validation is a note unless it names one of this bundle's objects.
+        bad = {"slug": "rel-broken", "status": "bogus", "code": [{"schema": "APP_CODE", "file": "02-code/z.sql",
+                                                                 "objectType": "PACKAGE BODY", "objectName": "PKG_Z"}]}
+        (broken / "release.json").write_text(json.dumps(bad), encoding="utf-8", newline="\n")
         code, out, err = self._run_cli(["check", "rel-old", "--env", "dev"])
         self.assertEqual(code, 0, out + err)
         self.assertIn("NOTE: releases/rel-broken was skipped by the cross-bundle checks", out)
+
+        bad["code"][0]["objectName"] = "pkg_a"
+        (broken / "release.json").write_text(json.dumps(bad), encoding="utf-8", newline="\n")
+        code, out, _ = self._run_cli(["check", "rel-old", "--env", "dev"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("releases/rel-broken (unreadable) also lists APP_CODE.PKG_A (PACKAGE BODY) in 02-code/z.sql", out)
+
+        # JSON that cannot be parsed cannot be compared at all: refuse.
+        (broken / "release.json").write_text("{not json", encoding="utf-8", newline="\n")
+        code, out, _ = self._run_cli(["check", "rel-old", "--env", "dev"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("releases/rel-broken/release.json cannot be parsed, so it cannot be checked for duplicates", out)
+        broken.joinpath("release.json").write_text(json.dumps({**bad, "code": []}), encoding="utf-8", newline="\n")
 
         manifest = self._manifest("rel-old")
         manifest["after"] = ["x-a", "x-a"]
@@ -498,6 +505,93 @@ class SupersedeOrderTests(unittest.TestCase):
         self.assertIn("supersedes/supersededBy", err)
         self.assertEqual(len(self._manifest("rel-new")["code"]), 1)
 
+
+    # ---- 8. review of #45: deployed copies, abandoned drafts, after gate ----------------------
+
+    def _deploy(self, slug: str, at: str) -> None:
+        manifest = self._manifest(slug)
+        manifest["status"] = "deployed"
+        manifest["deployedAt"] = at
+        self._save_manifest(slug, manifest)
+
+    def test_older_draft_copy_is_refused_once_the_newer_bundle_is_deployed(self) -> None:
+        self._bundle("rel-new", [PKG_B2])
+        self._deploy("rel-new", "2026-11-29T10:00:00Z")
+        self._bundle("rel-old", [PKG_A, PKG_B])
+        self._reset_calls()
+        plan = self._json(["check", "rel-old", "--env", "dev"])
+        self.assertFalse(plan["passed"])
+        self.assertTrue(any(
+            "APP_CODE.PKG_B (PACKAGE BODY) differs from the latest deployed copy rel-new/02-code/b2.sql" in f
+            and '"supersedes": [{"bundle": "rel-new", "file": "02-code/b2.sql"}]' in f
+            for f in plan["failures"]
+        ), plan["failures"])
+        self.assertEqual(self._read_state().get("calls", []), [], "a gate refusal must not open a database session")
+        code, _, err = self._run_dev("rel-old")
+        self.assertEqual(code, 1)
+        self.assertIn("differs from the latest deployed copy", err)
+
+    def test_a_newer_copy_must_supersede_the_latest_deployed_copy(self) -> None:
+        self._bundle("rel-v1", [PKG_B])
+        self._deploy("rel-v1", "2026-11-20T10:00:00Z")
+        self._bundle("rel-v2", [PKG_B2])
+        self._deploy("rel-v2", "2026-11-25T10:00:00Z")
+        self._bundle("rel-v3", [("b3.sql", "PKG_B", _package("PKG_B", "30"))])
+        # Naming only the older deployed copy is not enough.
+        self._set_link("rel-v3", "b3.sql", "supersedes", [{"bundle": "rel-v1", "file": "02-code/b.sql"}])
+        plan = self._json(["check", "rel-v3", "--env", "dev"])
+        self.assertFalse(plan["passed"])
+        self.assertTrue(any("latest deployed copy rel-v2/02-code/b2.sql" in f for f in plan["failures"]), plan["failures"])
+        self._set_link("rel-v3", "b3.sql", "supersedes", [{"bundle": "rel-v2", "file": "02-code/b2.sql"}])
+        code, out, err = self._run_cli(["check", "rel-v3", "--env", "dev"])
+        self.assertEqual(code, 0, out + err)
+
+    def test_identical_to_the_deployed_copy_is_a_note(self) -> None:
+        self._bundle("rel-v1", [PKG_B])
+        self._deploy("rel-v1", "2026-11-20T10:00:00Z")
+        self._bundle("rel-again", [("again.sql", "PKG_B", PKG_B[2])])
+        plan = self._json(["check", "rel-again", "--env", "dev"])
+        self.assertTrue(plan["passed"], plan["failures"])
+        self.assertIn("APP_CODE.PKG_B (PACKAGE BODY) is identical to the deployed copy rel-v1/02-code/b.sql", plan["duplicateNotes"])
+
+    def test_superseding_an_abandoned_draft_does_not_block_and_order_shows_it_closed(self) -> None:
+        self._bundle("rel-old", [PKG_B])
+        self._bundle("rel-new", [PKG_B2])
+        self._link_example()
+        code, out, err = self._run_cli(["check", "rel-new", "--env", "staging"])
+        self.assertEqual(code, 0, out + err)
+        data = self._json(["order", "--env", "staging"])
+        self.assertEqual([row["slug"] for row in data["order"]], ["rel-new"])
+        data = self._json(["order"])
+        self.assertEqual([row["slug"] for row in data["order"]], ["rel-new"])
+        code, out, _ = self._run_cli(["check", "rel-old", "--env", "dev"])
+        self.assertEqual(code, 0, out)
+        self.assertIn("superseded steps are not applied from this bundle", out)
+
+    def test_after_still_gates_the_run(self) -> None:
+        self._bundle("rel-old", [PKG_A])
+        self._bundle("rel-new", [PKG_D], after=["rel-old"])
+        code, out, _ = self._run_cli(["check", "rel-new", "--env", "dev"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("rel-old must run on dev before rel-new (after in release.json)", out)
+        self._write_env_state("rel-old", "dev")
+        code, out, err = self._run_cli(["check", "rel-new", "--env", "dev"])
+        self.assertEqual(code, 0, out + err)
+
+    def test_collect_names_the_latest_deployed_copy(self) -> None:
+        state = self._read_state()
+        state["envs"]["dev"]["objects"]["PACKAGE BODY:PKG_B"] = {"source": tr.DEV_PKG_SOURCE.replace("ORDERS_PKG", "PKG_B")}
+        self._write_state(state)
+        self._bundle("rel-v1", [PKG_B])
+        self._deploy("rel-v1", "2026-11-20T10:00:00Z")
+        self._bundle("rel-new", [])
+        code, _, err = self._run_cli([
+            "collect", "rel-new", "--from", "dev", "--schema", "APP_CODE",
+            "--object", "PACKAGE_BODY:PKG_B", "--mode", "replace",
+        ])
+        self.assertEqual(code, 0, err)
+        self.assertIn("NOTE: APP_CODE.PKG_B (PACKAGE BODY) was last deployed by rel-v1/02-code/b.sql", err)
+        self.assertIn('"supersedes": [{"bundle": "rel-v1", "file": "02-code/b.sql"}]', err)
 
 if __name__ == "__main__":
     unittest.main()
