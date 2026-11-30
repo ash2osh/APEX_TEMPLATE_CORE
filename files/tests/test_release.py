@@ -2132,7 +2132,7 @@ class ReleaseBundleTests(unittest.TestCase):
             self.assertIn("already in progress", str(ctx.exception))
 
         # Two runs in same second produce distinct backup and report paths
-        with mock.patch("scripts.release._utc_stamp", return_value="20261124T120000Z"):
+        with mock.patch("scripts.release_base._utc_stamp", return_value="20261124T120000Z"):
             self.assertEqual(self._run_cli(["run", "tag-pre-rel", "--env", "staging", "--confirm-target", "STAGEDB_UNQ"])[0], 0)
             self.assertEqual(self._run_cli(["run", "tag-pre-rel", "--env", "staging", "--confirm-target", "STAGEDB_UNQ"])[0], 0)
         backups = list((self.root / "scratch" / "backups").glob("tag-pre-rel-staging-*"))
