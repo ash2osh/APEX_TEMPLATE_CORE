@@ -1,0 +1,427 @@
+"""`release list`, `status`, `new` and `collect`.
+
+Part of `scripts.release`, which re-exports every name here.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import tempfile
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any
+
+from .path_utils import PathReparseError, relative_to_root
+from .release_state import effective_status, recorded_databases
+from .release_base import (
+    BundleStep, CODE_MODES, ENVIRONMENTS, ReleaseError, ReleaseUsageError, SCHEMA_VERSION, SECTION_DIRS,
+    _is_reparse_or_symlink, _normalize_object_spec, _parse_bundle_slug, _read_json_object, _safe_bundle_dir,
+    _utc_now, _validate_schema_name, _validate_slug, _write_json_lf,
+)
+from .release_source import compute_source_sha256
+from .release_manifest import _load_and_validate_manifest, _load_env, _resolve_schema_target
+from .release_session import _default_code_filename, _fetch_schema_objects, _format_collected_sql, _source_text_for_hash
+from .release_gate import (
+    _bundle_fingerprints, _latest_deployed_copy, _load_env_state, _other_bundle_copies, _status_label,
+    _superseded_json,
+)
+
+
+def cmd_list(repo_root: Path, fmt: str) -> int:
+    releases_dir = repo_root / "releases"
+    drafts: list[dict[str, Any]] = []
+    deployed: list[dict[str, Any]] = []
+    if releases_dir.is_dir():
+        for child in sorted(releases_dir.iterdir(), key=lambda p: p.name):
+            if not child.is_dir() or child.is_symlink():
+                continue
+            manifest_path = child / "release.json"
+            if not manifest_path.is_file():
+                continue
+            data = _read_json_object(manifest_path, f"releases/{child.name}/release.json")
+            entry = {
+                "slug": data.get("slug", child.name),
+                "status": data.get("status", "unknown"),
+                "createdAt": data.get("createdAt"),
+                "deployedAt": data.get("deployedAt"),
+                "deployedTarget": data.get("deployedTarget"),
+                "deployedCommit": data.get("deployedCommit"),
+                "schemas": data.get("schemas", []),
+                "counts": {
+                    "ddl": len(data.get("ddl") or []),
+                    "code": len(data.get("code") or []),
+                    "ords": len(data.get("ords") or []),
+                    "verify": len(data.get("verify") or []),
+                    "apps": len(data.get("apps") or []),
+                },
+            }
+            # ASHARIF 2026-11-25: effective status from the files and state/staging.json
+            try:
+                _m, list_steps, _s, list_apps, _f = _load_and_validate_manifest(child, child.name)
+                current, app_shas = _bundle_fingerprints(repo_root, list_steps, list_apps)
+                staging_state = _load_env_state(child, child.name, "staging")
+                effective, mismatches = effective_status(data, current, app_shas, staging_state)
+                entry["effectiveStatus"] = effective
+                entry["notOnStaging"] = mismatches
+                entry["label"] = _status_label(effective, mismatches, len(current) + len(app_shas), staging_state is not None)
+            except ReleaseError as exc:
+                entry["effectiveStatus"] = "unknown"
+                entry["notOnStaging"] = []
+                entry["label"] = f"{entry['status']}, unreadable: {exc}"
+            if entry["status"] == "deployed":
+                deployed.append(entry)
+            else:
+                drafts.append(entry)
+    if fmt == "json":
+        print(json.dumps({"schemaVersion": SCHEMA_VERSION, "draft": drafts, "deployed": deployed}, indent=2))
+        return 0
+    print("Open draft releases:")
+    if drafts:
+        for index, item in enumerate(drafts, start=1):
+            schemas = ", ".join(item["schemas"]) if item["schemas"] else "-"
+            counts = item["counts"]
+            print(
+                f"  {index}- {item['slug']} [{item['label']}] (schemas: {schemas}; "
+                f"ddl={counts['ddl']}, code={counts['code']}, ords={counts['ords']}, verify={counts['verify']}, apps={counts['apps']})"
+            )
+    else:
+        print("  (none)")
+    print("Deployed (locked) releases:")
+    if deployed:
+        for item in deployed:
+            print(f"  - {item['slug']} (deployedAt={item['deployedAt'] or '-'}, target={item['deployedTarget'] or '-'})")
+    else:
+        print("  (none)")
+    return 0
+
+
+def _state_database(state: Mapping[str, Any] | None) -> str | None:
+    names = sorted(set(recorded_databases(((state or {}).get("lastRun") or {}).get("identities")).values()))
+    return ", ".join(names) if names else None
+
+
+def cmd_status(
+    repo_root: Path,
+    bundle_arg: str,
+    *,
+    fmt: str,
+    live: bool,
+    env: str | None,
+    environ: Mapping[str, str] | None,
+    runner: Callable,
+) -> int:
+    """ASHARIF 2026-11-25: one row per step and app, one column per environment (offline unless --live)."""
+    if live and not env:
+        raise ReleaseUsageError("--live requires --env <dev|staging|prod>")
+    slug = _parse_bundle_slug(bundle_arg)
+    bundle_dir = _safe_bundle_dir(repo_root, slug)
+    if not bundle_dir.is_dir():
+        raise ReleaseError(f"release bundle not found: releases/{slug}")
+    manifest, steps, _schemas, apps, _forbidden = _load_and_validate_manifest(bundle_dir, slug)
+    current, app_shas = _bundle_fingerprints(repo_root, steps, apps)
+    states = {name: _load_env_state(bundle_dir, slug, name) for name in ENVIRONMENTS}
+    superseded_steps = [s for s in steps if s.superseded_by is not None]
+    superseded_files = [s.rel_file for s in superseded_steps]
+    effective, _mismatches = effective_status(manifest, current, app_shas, states["staging"], superseded=superseded_files)
+
+    def mark(recorded: Any, sha: str, key: str) -> str:
+        if not isinstance(recorded, dict):
+            return "-"
+        return "ok" if recorded.get(key) == sha else "old"
+
+    rows: list[dict[str, str]] = []
+    for rel, sha in current.items():
+        rows.append({"item": rel, **{name: mark(((st or {}).get("steps") or {}).get(rel), sha, "sha256") for name, st in states.items()}})
+    for app_id, sha in app_shas.items():
+        rows.append({
+            "item": f"app {app_id}",
+            **{name: mark(((st or {}).get("apps") or {}).get(str(app_id)), sha, "sourceSha256") for name, st in states.items()},
+        })
+    # ASHARIF 2026-11-30: a superseded step shows the same marker in every environment column
+    for step in superseded_steps:
+        rows.append({"item": step.rel_file, **{name: "superseded" for name in states}})
+
+    drift: dict[str, list[str]] = {}
+    if live and env:
+        env_state = states.get(env) or {}
+        recorded_steps = env_state.get("steps") or {}
+        values = _load_env(repo_root, environ)
+        scratch_root = repo_root / "scratch"
+        scratch_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        by_schema: dict[str, list[BundleStep]] = {}
+        for step in steps:
+            entry = recorded_steps.get(step.rel_file)
+            if step.superseded_by is None and step.section == "code" and isinstance(entry, dict) and entry.get("liveSha256"):
+                by_schema.setdefault(step.schema, []).append(step)
+        drifted: list[str] = []
+        for schema, schema_steps in by_schema.items():
+            target = _resolve_schema_target(values, env, schema, operation="migration")
+            items = list(dict.fromkeys((s.object_type, s.object_name) for s in schema_steps))
+            with tempfile.TemporaryDirectory(prefix="release-status-", dir=scratch_root) as tmp_dir:
+                _, fetched = _fetch_schema_objects(
+                    runner,
+                    target,
+                    Path(tmp_dir),
+                    items,
+                    include_ddl=any(t in {"VIEW", "TRIGGER"} for t, _ in items),
+                    environ=values,
+                )
+            for step in schema_steps:
+                obj = fetched.get((step.object_type, step.object_name)) or {}
+                live_now = (
+                    compute_source_sha256(_source_text_for_hash(step.object_type, obj))
+                    if obj.get("exists") is True
+                    else None
+                )
+                if live_now != recorded_steps[step.rel_file].get("liveSha256"):
+                    drifted.append(step.rel_file)
+        drift[env] = drifted
+
+    last_runs = {name: ((st or {}).get("lastRun") or {}).get("at") for name, st in states.items()}
+    # ASHARIF 2026-11-26: the database each environment's record was written on (blank = never run)
+    databases = {name: _state_database(st) for name, st in states.items()}
+    if fmt == "json":
+        print(json.dumps({
+            "schemaVersion": SCHEMA_VERSION,
+            "slug": slug,
+            "status": manifest.get("status"),
+            "effectiveStatus": effective,
+            "lastRuns": last_runs,
+            "databases": databases,
+            "rows": rows,
+            "superseded": _superseded_json(superseded_steps),
+            "drift": drift,
+        }, indent=2))
+        return 0
+    print(f"{slug}   status: {manifest.get('status')} (effective: {effective})")
+    print("last runs: " + ", ".join(f"{name} {last_runs[name] or '-'}" for name in ENVIRONMENTS))
+    print("databases: " + ", ".join(f"{name} {databases[name] or '-'}" for name in ENVIRONMENTS))
+    width = max([len("STEP")] + [len(r["item"]) for r in rows]) + 2
+    print("STEP".ljust(width) + "DEV".ljust(12) + "STAGING".ljust(12) + "PROD")
+    for row in rows:
+        print(row["item"].ljust(width) + row["dev"].ljust(12) + row["staging"].ljust(12) + row["prod"])
+    print("legend: ok = current version applied, old = an older version applied, - = never applied")
+    if superseded_steps:
+        print("superseded = a newer bundle replaces this step; it is never applied from this bundle")
+    for name, files in drift.items():
+        if files:
+            for rel in files:
+                print(f"drift on {name}: {rel} (changed since our apply)")
+        else:
+            print(f"drift on {name}: none")
+    return 0
+
+
+# ASHARIF 2026-11-26: release adopt reads the run report that proves DDL, ORDS and app steps. The layout
+# is the one cmd_run writes in its finally block.
+_REPORT_HEADER_RE = re.compile(r"(?m)^# Release Report: (\S+) \((\w+)\)[ \t]*$")
+_REPORT_IDENTITY_RE = re.compile(r"(?m)^- `([^`]+)`: `DB_UNIQUE_NAME=([^`]*)`, `CON_NAME=([^`]*)`, `USER=([^`]*)`")
+
+
+def cmd_new(repo_root: Path, raw_slug: str) -> int:
+    slug = _validate_slug(raw_slug)
+    bundle_dir = _safe_bundle_dir(repo_root, slug)
+    if bundle_dir.exists():
+        raise ReleaseError(f"release bundle already exists: releases/{slug}")
+    bundle_dir.mkdir(parents=True, exist_ok=False)
+    for _, subdir in SECTION_DIRS:
+        (bundle_dir / subdir).mkdir(parents=True, exist_ok=True)
+    manifest = {
+        "schemaVersion": SCHEMA_VERSION,
+        "slug": slug,
+        "status": "draft",
+        "createdAt": _utc_now(),
+        "schemas": [],
+        "ddl": [],
+        "code": [],
+        "ords": [],
+        "verify": [],
+        "apps": [],
+        "forbiddenPatterns": [],
+    }
+    _write_json_lf(bundle_dir / "release.json", manifest)
+    print(f"Created draft release bundle: releases/{slug}")
+    return 0
+
+
+def cmd_collect(
+    repo_root: Path,
+    bundle_arg: str,
+    *,
+    from_env: str,
+    schema_arg: str,
+    object_spec: str,
+    mode: str,
+    target_env: str | None,
+    file_arg: str | None,
+    environ: Mapping[str, str] | None,
+    runner: Callable,
+) -> int:
+    slug = _parse_bundle_slug(bundle_arg)
+    bundle_dir = _safe_bundle_dir(repo_root, slug)
+    if not bundle_dir.is_dir():
+        raise ReleaseError(f"release bundle not found: releases/{slug}")
+    manifest_path = bundle_dir / "release.json"
+    manifest = _read_json_object(manifest_path, f"releases/{slug}/release.json")
+    if manifest.get("status") == "deployed":
+        raise ReleaseError(f"release bundle '{slug}' is deployed and locked")
+
+    schema = _validate_schema_name(schema_arg)
+    object_type, object_name = _normalize_object_spec(object_spec)
+    if mode not in CODE_MODES:
+        raise ReleaseUsageError(f"unsupported mode {mode!r}; use new, replace, or patch")
+    if mode == "patch" and not target_env:
+        raise ReleaseUsageError("--mode patch requires --target-env <dev|staging|prod> to compute baseSha256")
+
+    values = _load_env(repo_root, environ)
+    source_target = _resolve_schema_target(values, from_env, schema, operation="read")
+
+    scratch_root = repo_root / "scratch"
+    scratch_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="release-collect-", dir=scratch_root) as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        _, fetched = _fetch_schema_objects(
+            runner,
+            source_target,
+            tmp_path / "source",
+            [(object_type, object_name)],
+            include_ddl=object_type in {"VIEW", "TRIGGER"},
+            environ=values,
+        )
+        item = fetched.get((object_type, object_name))
+        if not item or item.get("exists") is not True:
+            raise ReleaseError(f"{schema}.{object_name} ({object_type}) does not exist in {from_env}")
+        sql_text = _format_collected_sql(object_type, object_name, schema, item)
+
+        base_sha256: str | None = None
+        if mode == "patch":
+            assert target_env is not None
+            patch_target = _resolve_schema_target(values, target_env, schema, operation="migration")
+            _, target_fetched = _fetch_schema_objects(
+                runner,
+                patch_target,
+                tmp_path / "target",
+                [(object_type, object_name)],
+                include_ddl=object_type in {"VIEW", "TRIGGER"},
+                environ=values,
+            )
+            target_item = target_fetched.get((object_type, object_name))
+            if not target_item or target_item.get("exists") is not True:
+                raise ReleaseError(f"{schema}.{object_name} ({object_type}) does not exist in {target_env} for patch")
+            target_source = _source_text_for_hash(object_type, target_item)
+            if not target_source.strip():
+                raise ReleaseError(f"{schema}.{object_name} ({object_type}) returned empty source in {target_env}")
+            base_sha256 = compute_source_sha256(target_source)
+
+    code_dir = bundle_dir / "02-code"
+    code_dir.mkdir(parents=True, exist_ok=True)
+    raw_rel = file_arg if file_arg else _default_code_filename(schema, object_type, object_name)
+    norm_rel = raw_rel.replace("\\", "/").strip()
+    while norm_rel.startswith("./"):
+        norm_rel = norm_rel[2:]
+    if norm_rel.startswith("02-code/"):
+        norm_rel = norm_rel[len("02-code/") :]
+    if not norm_rel or norm_rel.startswith("/") or any(p in {"", ".", ".."} for p in norm_rel.split("/")):
+        raise ReleaseUsageError(f"invalid --file path under 02-code/: {raw_rel!r}")
+    dest_path = code_dir / norm_rel
+    try:
+        checked_rel = relative_to_root(dest_path, code_dir)
+    except (PathReparseError, ValueError) as exc:
+        raise ReleaseUsageError(f"invalid --file path under 02-code/: {exc}") from exc
+    if _is_reparse_or_symlink(code_dir) or _is_reparse_or_symlink(dest_path):
+        raise ReleaseError(f"destination cannot be a symlink: {dest_path}")
+
+    rel_entry_file = f"02-code/{checked_rel.as_posix()}"
+    code_list = list(manifest.get("code") or [])
+    for existing in code_list:
+        if not isinstance(existing, dict):
+            continue
+        same_obj = (
+            existing.get("schema") == schema
+            and existing.get("objectType") == object_type
+            and existing.get("objectName") == object_name
+        )
+        if same_obj:
+            continue
+        existing_file = str(existing.get("file") or "").strip().replace("\\", "/")
+        while existing_file.startswith("./"):
+            existing_file = existing_file[2:]
+        if existing_file and not existing_file.startswith("02-code/"):
+            existing_file = f"02-code/{existing_file}"
+        same_path = existing_file.casefold() == rel_entry_file.casefold()
+        if not same_path and dest_path.exists():
+            existing_disk = bundle_dir / existing_file
+            try:
+                same_path = existing_disk.exists() and os.path.samefile(existing_disk, dest_path)
+            except OSError:
+                same_path = False
+        if same_path:
+            raise ReleaseError(
+                f"bundle file {rel_entry_file} is already used by "
+                f"{existing.get('schema')}.{existing.get('objectName')} ({existing.get('objectType')})"
+            )
+
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    dest_path.write_text(sql_text, encoding="utf-8", newline="\n")
+
+    new_entry: dict[str, Any] = {
+        "schema": schema,
+        "file": rel_entry_file,
+        "objectType": object_type,
+        "objectName": object_name,
+        "mode": mode,
+    }
+    if base_sha256 is not None:
+        new_entry["baseSha256"] = base_sha256
+
+    replaced = False
+    for idx, existing in enumerate(code_list):
+        if (
+            isinstance(existing, dict)
+            and existing.get("schema") == schema
+            and existing.get("objectType") == object_type
+            and existing.get("objectName") == object_name
+        ):
+            code_list[idx] = new_entry
+            replaced = True
+            break
+    if not replaced:
+        code_list.append(new_entry)
+    manifest["code"] = code_list
+    schemas = list(manifest.get("schemas") or [])
+    if schema not in schemas:
+        schemas.append(schema)
+    manifest["schemas"] = schemas
+    # ASHARIF 2026-11-25: a change after staging returns the bundle to draft.
+    returned_to_draft = manifest.get("status") == "staged"
+    if returned_to_draft:
+        manifest["status"] = "draft"
+        for key in ("stagedAt", "stagedTarget", "stagedCommit"):
+            manifest.pop(key, None)
+    _write_json_lf(manifest_path, manifest)
+
+    # ASHARIF 2026-11-30: the same object in another open bundle is a warning here; check and run refuse it.
+    for other_slug, other_file in _other_bundle_copies(repo_root, slug, schema, object_type, object_name):
+        print(
+            f"WARNING: {schema}.{object_name} ({object_type}) is also in {other_slug}/{other_file} (not deployed); "
+            "if both bundles install it, add supersedes/supersededBy to their code entries or remove one copy",
+            file=sys.stderr,
+        )
+    deployed_copy = _latest_deployed_copy(repo_root, slug, schema, object_type, object_name)
+    if deployed_copy is not None:
+        print(
+            f"NOTE: {schema}.{object_name} ({object_type}) was last deployed by {deployed_copy[0]}/{deployed_copy[1]}; "
+            "check and run refuse a different copy until its code entry names it: "
+            f'"supersedes": [{{"bundle": "{deployed_copy[0]}", "file": "{deployed_copy[1]}"}}]',
+            file=sys.stderr,
+        )
+    msg = f"Collected {schema}.{object_name} ({object_type}, mode={mode}) -> releases/{slug}/{rel_entry_file}"
+    if base_sha256:
+        msg += f" (baseSha256={base_sha256[:12]}...)"
+    print(msg)
+    if returned_to_draft:
+        print(f"releases/{slug}/release.json status returned to draft (changed after staging); rerun staging before production")
+    return 0

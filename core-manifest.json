@@ -256,12 +256,17 @@
     },
     {
       "path": "scripts/release.py",
-      "sha256": "8ed0bac9c80e90140910ec8725329a649c792b3f67f9a1ce0789f20b7447edd3",
+      "sha256": "c8e7da94f74af2e4e079335baafafe7628a894288017b11aa0b67448662b3948",
       "executable": false
     },
     {
       "path": "scripts/release_base.py",
       "sha256": "55b1998807b3eb5457b114b1f848dbf75eec4a9b363b266d29745fe40cec79a1",
+      "executable": false
+    },
+    {
+      "path": "scripts/release_commands.py",
+      "sha256": "3c773f425d89a651e072877f61841e565abb6f53ba8f73b336ea401edfb7167f",
       "executable": false
     },
     {
