@@ -775,6 +775,11 @@
       "executable": false
     },
     {
+      "path": "tests/test_release_modules.py",
+      "sha256": "720d488bee3d31dd89cb5e65496cd51ad202430f2588457f09de7c2eae07000c",
+      "executable": false
+    },
+    {
       "path": "tests/test_release_state.py",
       "sha256": "fd539ef996a511571c43c72a2a18733d851cb74b2084a6073b3747d1634c7aa1",
       "executable": false
