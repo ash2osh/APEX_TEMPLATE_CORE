@@ -256,7 +256,7 @@
     },
     {
       "path": "scripts/release.py",
-      "sha256": "0f2134d1cacb054c6fd6c629c90a3e4c825da6d68b5f9f74d3058289d9086277",
+      "sha256": "91dcd344375ab9dd8707febdeab1c32de171930efaf743477d3ae56ded030cb8",
       "executable": false
     },
     {
@@ -287,6 +287,11 @@
     {
       "path": "scripts/release_manifest.py",
       "sha256": "896683c96b836f6dd54b99b7abe1ceef3213e3b95e1f38fe88c059d993ef4a31",
+      "executable": false
+    },
+    {
+      "path": "scripts/release_preflight.py",
+      "sha256": "90219c64b0bd4260d06fcf46ecac9e376ba91fb8552701ec7de749d2a9d35de1",
       "executable": false
     },
     {
