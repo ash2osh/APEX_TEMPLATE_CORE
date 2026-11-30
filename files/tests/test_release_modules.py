@@ -38,5 +38,15 @@ class ReleaseModuleTests(unittest.TestCase):
                 self.assertLessEqual(len(path.read_text(encoding="utf-8").splitlines()), ceiling)
 
 
+    def test_cmd_run_is_a_short_sequence_of_phases(self) -> None:
+        tree = ast.parse((ROOT / "scripts" / "release_run.py").read_text(encoding="utf-8"))
+        sizes = {
+            node.name: node.end_lineno - node.lineno + 1
+            for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+        }
+        self.assertLessEqual(sizes["cmd_run"], 150)
+        self.assertEqual({}, {name: size for name, size in sizes.items() if size > 200})
+
+
 if __name__ == "__main__":
     unittest.main()
