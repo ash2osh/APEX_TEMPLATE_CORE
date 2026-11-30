@@ -20,6 +20,7 @@ import _test_subprocess_safety  # noqa: F401
 import fake_sqlcl
 
 from scripts import release
+from scripts import release_session
 
 
 BASE_ENV = {
@@ -2132,7 +2133,7 @@ class ReleaseBundleTests(unittest.TestCase):
             self.assertIn("already in progress", str(ctx.exception))
 
         # Two runs in same second produce distinct backup and report paths
-        with mock.patch("scripts.release._utc_stamp", return_value="20261124T120000Z"):
+        with mock.patch("scripts.release_base._utc_stamp", return_value="20261124T120000Z"):
             self.assertEqual(self._run_cli(["run", "tag-pre-rel", "--env", "staging", "--confirm-target", "STAGEDB_UNQ"])[0], 0)
             self.assertEqual(self._run_cli(["run", "tag-pre-rel", "--env", "staging", "--confirm-target", "STAGEDB_UNQ"])[0], 0)
         backups = list((self.root / "scratch" / "backups").glob("tag-pre-rel-staging-*"))
@@ -2863,7 +2864,7 @@ class ReleaseBundleTests(unittest.TestCase):
 
     def _interrupt_driver(self, driver_name: str, log: str | None = None):
         """Patch the SQLcl runner so the named driver stops with Ctrl-C, optionally leaving partial output."""
-        real = release._run_driver
+        real = release_session._run_driver
 
         def stop(runner, target, run_dir, name, *args, **kwargs):
             if name != driver_name:
@@ -2873,7 +2874,7 @@ class ReleaseBundleTests(unittest.TestCase):
                 (run_dir / "sqlcl-output.log").write_text(log, encoding="utf-8", newline="\n")
             raise KeyboardInterrupt
 
-        return mock.patch.object(release, "_run_driver", stop)
+        return mock.patch.object(release_session, "_run_driver", stop)
 
     def test_interrupt_after_ddl_writes_the_resume_record(self) -> None:
         bundle = self._make_two_ddl_bundle("ctrlc-rel")
