@@ -251,7 +251,7 @@
     },
     {
       "path": "scripts/read_only_query.py",
-      "sha256": "37f07c6904e69b85442e89c59e5d728082c69735216fcef28fb0b0b038a48b3a",
+      "sha256": "1c95f0a2788d0dabfa4e8103c89670f8b2ff3da7a6421e020112167f25e39424",
       "executable": false
     },
     {
@@ -701,7 +701,7 @@
     },
     {
       "path": "tests/test_read_only_query.py",
-      "sha256": "c13a32c29753639e92deabb9300fc1c5622767dea5cb53d64018b76014523414",
+      "sha256": "baa7c491655fe8043e0a8527355ab89713c837be3434a79c9b7a1e36f85bbbda",
       "executable": false
     },
     {

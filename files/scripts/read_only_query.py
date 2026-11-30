@@ -84,6 +84,16 @@ _ALIAS_RESERVED = _FROM_TERMINATORS | {
     "as", "cross", "full", "inner", "join", "left", "natural", "on", "outer", "right", "using",
 }
 _JOIN_MODIFIERS = {"cross", "full", "inner", "left", "natural", "outer", "right"}
+# Oracle SQL reserved words: unquoted, none of them can name a function.
+_RESERVED_WORDS = frozenset("""
+access add all alter and any as asc audit between by char check cluster column comment compress connect create current
+date decimal default delete desc distinct drop else exclusive exists file float for from grant group having identified
+immediate in increment index initial insert integer intersect into is level like lock long maxextents minus mlslabel
+mode modify noaudit nocompress not nowait null number of offline on online option or order pctfree prior public raw
+rename resource revoke row rowid rownum rows select session set share size smallint start successful synonym sysdate
+table then to trigger uid union unique update user validate values varchar varchar2 view whenever where with
+""".split())
+_IN_LIST_LIMIT = 999
 _ORDS_KEYS = ("ORDS_SCHEMA", "ORDS_SQLCL_CONNECTION", "ORDS_EXPECTED_USER")
 _PROFILE_KEYS = {
     "tables": ("TABLES_SCHEMA", "TABLES_SQLCL_CONNECTION", "TABLES_EXPECTED_USER"),
@@ -151,15 +161,15 @@ def _read_q_quoted(source: str, start: int, national: bool) -> tuple[int, str]:
     return end + len(ending), source[quote_index + 2 : end]
 
 
-def _scan(sql: str) -> tuple[list[_Token], list[tuple[str, str]]]:
+def _scan(sql: str, *, limit: int | None = MAX_QUERY_BYTES) -> tuple[list[_Token], list[tuple[str, str]]]:
     if not isinstance(sql, str) or not sql.strip():
         raise QueryError("query must be a nonempty SELECT or WITH-SELECT statement")
     try:
         encoded = sql.encode("utf-8")
     except UnicodeEncodeError:
         raise QueryError("query must contain valid UTF-8 text") from None
-    if len(encoded) > MAX_QUERY_BYTES:
-        raise QueryError(f"query exceeds the {MAX_QUERY_BYTES}-byte input limit")
+    if limit is not None and len(encoded) > limit:
+        raise QueryError(f"query exceeds the {limit}-byte input limit")
 
     tokens: list[_Token] = []
     parts: list[tuple[str, str]] = []
@@ -409,6 +419,30 @@ def _collect_sources(tokens: Sequence[_Token]) -> tuple[set[str], set[str]]:
     return qualifiers, source_offsets
 
 
+def _unqualified_names(tokens: Sequence[_Token]) -> list[str]:
+    """Names Oracle could resolve to a function: identifiers used as values without a qualifier.
+
+    ``SELECT do_work FROM dual`` runs a function. ``alias.do_work`` never does (ORA-00904), so a
+    qualified name, a relation name, a bind name and an allowed builtin call are not candidates.
+    """
+    _, source_offsets = _collect_sources(tokens)
+    names: set[str] = set()
+    for index, token in enumerate(tokens):
+        name = _identifier(token)
+        if name is None or index in source_offsets:
+            continue
+        if index > 0 and tokens[index - 1].raw in {".", ":"}:
+            continue
+        if index + 1 < len(tokens) and tokens[index + 1].raw in {".", "("}:
+            continue
+        if token.kind == "word":
+            if name not in _RESERVED_WORDS:
+                names.add(token.raw.upper())
+        else:
+            names.add(token.value)
+    return sorted(names)
+
+
 def _validate_tokens(tokens: Sequence[_Token], *, allowed_binds: set[str] | None = None) -> None:
     if not tokens:
         raise QueryError("query must be a nonempty SELECT or WITH-SELECT statement")
@@ -650,6 +684,41 @@ def _sql_literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
+def _name_filter(column: str, names: Sequence[str]) -> str:
+    chunks = []
+    for start in range(0, len(names), _IN_LIST_LIMIT):
+        literals = [_sql_literal(name) for name in names[start : start + _IN_LIST_LIMIT]]
+        # Short lines: SQLcl limits the length of one input line.
+        rows = ",\n".join(", ".join(literals[row : row + 20]) for row in range(0, len(literals), 20))
+        chunks.append(f"{column} IN ({rows})")
+    return "(" + " OR ".join(chunks) + ")"
+
+
+def _function_name_lines(names: Sequence[str], marker: str) -> list[str]:
+    """Driver statements that print the names resolving to a function, then fail if there are any.
+
+    Covers functions of the current schema, synonym chains ending at a function, and synonyms over a
+    database link (their target cannot be inspected). No clause starts a line with a SQLcl command word.
+    """
+    if not names:
+        return []
+    current = "SYS_CONTEXT('USERENV','CURRENT_SCHEMA')"
+    hits = (
+        f"SELECT o.object_name AS n FROM all_objects o WHERE o.owner = {current} AND o.object_type = 'FUNCTION' AND "
+        + _name_filter("o.object_name", names)
+        + "\nUNION SELECT c.n FROM (SELECT CONNECT_BY_ROOT synonym_name AS n, table_owner, table_name, db_link "
+        + f"FROM all_synonyms START WITH owner IN ({current}, 'PUBLIC') AND "
+        + _name_filter("synonym_name", names)
+        + " CONNECT BY NOCYCLE PRIOR table_owner = owner AND PRIOR table_name = synonym_name) c "
+        + "WHERE c.db_link IS NOT NULL OR EXISTS (SELECT 1 FROM all_objects f "
+        + "WHERE f.owner = c.table_owner AND f.object_name = c.table_name AND f.object_type = 'FUNCTION')"
+    )
+    return [
+        f"SELECT '{marker}_F:' || n FROM ({hits});",
+        f"SELECT CASE WHEN NOT EXISTS ({hits}) THEN 1 ELSE TO_NUMBER('QUERY_NAMES_A_FUNCTION') END FROM DUAL;",
+    ]
+
+
 def build_driver(
     target: Target,
     prepared_query: str,
@@ -743,6 +812,8 @@ def build_driver(
         identity_query,
         f"PROMPT {marker}_IDENTITY_END",
     ]
+    # The prepared text can be longer than the validated input (multi-line literals are expanded).
+    lines.extend(_function_name_lines(_unqualified_names(_scan(prepared_query, limit=None)[0]), marker))
     if variable_lines:
         lines.extend(variable_lines)
         lines.append("BEGIN")
@@ -886,7 +957,16 @@ def run_query(
                 timeout_seconds=DEFAULT_TIMEOUT_SECONDS,
                 output_limit_bytes=MAX_CAPTURE_BYTES,
             )
-        except SqlclError:
+        except SqlclError as error:
+            prefix = marker + "_F:"
+            names = sorted({
+                line[len(prefix) :].strip() for line in (error.output or "").splitlines() if line.startswith(prefix)
+            })
+            if names:
+                raise QueryError(
+                    f"query names a database function: {', '.join(names)}; "
+                    "qualify a column with its relation alias (alias.column)"
+                ) from None
             raise QueryError("SQLcl did not complete within the limit; the query result is unknown and withheld") from None
         return parse_query_output(result.output, marker, target, max_rows=max_rows)
 
