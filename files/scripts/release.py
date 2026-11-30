@@ -3520,14 +3520,18 @@ def _render_apply_driver(
     patch_sources: Mapping[tuple[str, str], str] | None = None,
     step_texts: Mapping[str, str] | None = None,
 ) -> str:
-    """Render 1 SQLcl driver for single-schema bundles: target guard, before-invalids, 01-ddl -> 02-code -> 03-ords, ALL_ERRORS, after-invalids."""
+    """Render 1 SQLcl driver for single-schema bundles: target guard, 01-ddl -> 02-code -> 03-ords, ALL_ERRORS, after-invalids.
+
+    The before-invalids baseline is read in its own read-only session first (_render_before_invalids_driver), as for
+    multi-schema bundles: SQLcl 26.3 was seen dropping DBMS_OUTPUT printed before a package-body compile in the same
+    session, which lost the baseline frame after the steps had already been applied.
+    """
     ddl_steps = [s for s in schema_steps if s.section == "ddl"]
     code_steps = [s for s in schema_steps if s.section == "code"]
     ords_steps = [s for s in schema_steps if s.section == "ords"]
 
     lines = _apply_session_prelude(target)
     lines.extend(_target_identity_guard_lines(target, confirm_target=confirm_target, preflight_con_name=preflight_con_name))
-    lines.extend(_before_invalids_lines(target))
     if ddl_steps:
         lines.extend(_sql_step_lines(target, ddl_steps, allow_existing=allow_existing, patch_sources=patch_sources, step_texts=step_texts))
     if code_steps:
@@ -3545,7 +3549,7 @@ def _render_before_invalids_driver(
     confirm_target: str | None = None,
     preflight_con_name: str | None = None,
 ) -> str:
-    """Render read-only invalid-object baseline driver for multi-schema bundles."""
+    """Render the read-only invalid-object baseline driver, run before any apply session (single- and multi-schema bundles)."""
     lines = _apply_session_prelude(target)
     lines.extend(_target_identity_guard_lines(target, confirm_target=confirm_target, preflight_con_name=preflight_con_name))
     lines.append("SET TRANSACTION READ ONLY;")
@@ -4255,6 +4259,31 @@ def cmd_run(
                         schema = apply_schemas[0]
                         schema_apply_steps = [s for s in steps if s.schema == schema and s.section in {"ddl", "code", "ords"}]
                         schema_code_steps = [s for s in schema_apply_steps if s.section == "code"]
+                        # Read the invalid-object baseline in its own read-only session before any DDL runs (see _render_apply_driver).
+                        before_sql = _render_before_invalids_driver(
+                            targets[schema],
+                            confirm_target=confirm_target,
+                            preflight_con_name=identities[schema].get("con_name"),
+                        )
+                        before_output = _run_driver(
+                            runner,
+                            targets[schema],
+                            tmp_path / f"before-invalids-{schema}",
+                            "release-before-invalids.sql",
+                            before_sql,
+                            phase="preconditions",
+                            environ=values,
+                        )
+                        before_payload = _extract_framed_json(before_output, "BEFORE_INVALID")
+                        before_identity = _verify_live_identity(before_payload.get("identity") or {}, targets[schema])
+                        _assert_matching_session_identity(
+                            before_identity,
+                            identities[schema],
+                            schema=schema,
+                            phase="preconditions",
+                            confirm_target=confirm_target,
+                        )
+                        before_invalids[schema] = _invalid_set(before_payload.get("invalids") or [])
                         driver_sql = _render_apply_driver(
                             targets[schema],
                             schema_apply_steps,
@@ -4278,16 +4307,6 @@ def cmd_run(
                             total=len(schema_apply_steps),
                             finished=finished_steps,
                         )
-                        before_payload = _extract_framed_json(output, "BEFORE_INVALID")
-                        before_identity = _verify_live_identity(before_payload.get("identity") or {}, targets[schema])
-                        _assert_matching_session_identity(
-                            before_identity,
-                            identities[schema],
-                            schema=schema,
-                            phase="apply",
-                            confirm_target=confirm_target,
-                        )
-                        before_invalids[schema] = _invalid_set(before_payload.get("invalids") or [])
                         output_lines = set(output.splitlines())
                         for sstep in schema_apply_steps:
                             marker = f"RELEASE_STEP_END:{sstep.rel_file}"

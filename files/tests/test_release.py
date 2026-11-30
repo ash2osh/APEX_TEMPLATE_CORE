@@ -202,7 +202,8 @@ if "RELEASE_FETCH_BEGIN" in driver:
     print("RELEASE_FETCH_VERIFIED")
     sys.exit(0)
 
-if "RELEASE_BEFORE_INVALID_BEGIN" in driver and "RELEASE_POST_APPLY_BEGIN" in driver:
+# Single-schema apply session: steps then the post-apply check. The before-invalids baseline comes from its own session.
+if "RELEASE_POST_APPLY_BEGIN" in driver and "PROMPT RELEASE_STEP_START" in driver:
     _check_identity_guards()
     _check_step_guards()
     if env_state.get("failDdl"):
@@ -223,17 +224,12 @@ if "RELEASE_BEFORE_INVALID_BEGIN" in driver and "RELEASE_POST_APPLY_BEGIN" in dr
     state.setdefault("appliedSteps", []).extend(steps)
     _record_applied_objects()
     Path(state_path).write_text(json.dumps(state), encoding="utf-8")
-    before_payload = {"identity": identity, "invalids": env_state.get("beforeInvalids", [])}
     post_payload = {
         "errors": env_state.get("codeErrors", []),
         "warnings": env_state.get("codeWarnings", []),
         "expectedObjects": _expected_objects_payload(),
         "invalids": env_state.get("afterInvalids", []),
     }
-    print("RELEASE_BEFORE_INVALID_BEGIN")
-    print(json.dumps(before_payload))
-    print("RELEASE_BEFORE_INVALID_END")
-    print("RELEASE_BEFORE_INVALID_VERIFIED")
     for s in steps:
         print(f"RELEASE_STEP_START:{s}")
         print(f"RELEASE_STEP_END:{s}")
@@ -2451,7 +2447,20 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertIn("BEGIN\n  DBMS_OUTPUT.ENABLE(NULL);", release._render_post_apply_driver(target, []))
 
         apply_sql = release._render_apply_driver(target, [])
-        self.assertEqual(apply_sql.count("DBMS_OUTPUT.ENABLE(NULL);"), 2)
+        # ASHARIF 2026-11-30: only the post-apply block; the before-invalids baseline has its own session now
+        self.assertEqual(apply_sql.count("DBMS_OUTPUT.ENABLE(NULL);"), 1)
+
+    def test_single_schema_baseline_is_read_in_its_own_read_only_session(self) -> None:
+        # ASHARIF 2026-11-30: SQLcl 26.3 dropped DBMS_OUTPUT printed before a package-body compile in the same session, so the
+        # baseline frame vanished after the steps had been applied ("SQLcl output missing RELEASE_BEFORE_INVALID_BEGIN/END frame").
+        target = release.Target("staging", "stage_conn", "APP_LOGIN", "APP_CODE", "staging")
+        apply_sql = release._render_apply_driver(target, [])
+        self.assertNotIn("RELEASE_BEFORE_INVALID_BEGIN", apply_sql)
+        self.assertIn("RELEASE_POST_APPLY_BEGIN", apply_sql)
+        before_sql = release._render_before_invalids_driver(target)
+        self.assertIn("RELEASE_BEFORE_INVALID_BEGIN", before_sql)
+        self.assertIn("SET TRANSACTION READ ONLY;", before_sql)
+        self.assertLess(before_sql.index("SET TRANSACTION READ ONLY;"), before_sql.index("RELEASE_BEFORE_INVALID_BEGIN"))
 
     def test_render_fetch_objects_driver_source_items_filters_source_and_ddl_only(self) -> None:
         target = release.Target("staging", "stage_conn", "APP_LOGIN", "APP_CODE", "staging")
