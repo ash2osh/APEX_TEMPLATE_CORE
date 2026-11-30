@@ -256,12 +256,12 @@
     },
     {
       "path": "scripts/release.py",
-      "sha256": "2d645cc73650a1389e41965ee8631bf69c10e22d426319b9a0e19bea304d9ee4",
+      "sha256": "6789a9396463ddcdf3c9f5c7ed92bfbfe45625bc85ecaca2b83358bcedff1c3f",
       "executable": false
     },
     {
       "path": "scripts/release_state.py",
-      "sha256": "c790145018c35377f6d1f072e57a713d30ee55a167462e9375eef43575971ae0",
+      "sha256": "f890d20eff8d5e2d23674d36c5beecd2202012a394c36f23a9035cbf73982d9f",
       "executable": false
     },
     {
@@ -717,6 +717,11 @@
     {
       "path": "tests/test_release_state.py",
       "sha256": "fd539ef996a511571c43c72a2a18733d851cb74b2084a6073b3747d1634c7aa1",
+      "executable": false
+    },
+    {
+      "path": "tests/test_release_supersede_order.py",
+      "sha256": "1f705c966e9b6ca554908e4daec740b8e873c42f5b1d04a1e9d20e2d3b3d9e33",
       "executable": false
     },
     {

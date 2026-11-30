@@ -13,6 +13,7 @@ import contextlib
 import difflib
 import fnmatch
 import hashlib
+import heapq
 import importlib
 import inspect
 import json
@@ -139,6 +140,10 @@ class BundleStep:
     mode: str | None = None
     base_sha256: str | None = None
     objects: tuple[tuple[str, str], ...] = ()
+    # ASHARIF 2026-11-30: code entries only. supersedes names older (bundle, file) entries this one replaces;
+    # superseded_by names the newer (bundle, file) entry that replaces this one (such a step is never applied).
+    supersedes: tuple[tuple[str, str], ...] = ()
+    superseded_by: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -172,6 +177,10 @@ class PreflightResult:
     partial: dict[str, Any] | None = None
     # ASHARIF 2026-11-26: every 01-ddl file of the bundle in order (not only the ones this run applies)
     ddl_files: list[str] = field(default_factory=list)
+    # ASHARIF 2026-11-30: superseded code steps (listed, never applied) and the cross-bundle notes
+    superseded: list[BundleStep] = field(default_factory=list)
+    gate_notes: list[str] = field(default_factory=list)
+    duplicate_notes: list[str] = field(default_factory=list)
 
 
 def _utc_now() -> str:
@@ -595,6 +604,32 @@ def _resolve_schema_target(values: Mapping[str, str], environment: str, schema: 
         raise ReleaseUsageError(str(exc)) from exc
 
 
+# ASHARIF 2026-11-30: a bundle name written in release.json (after, supersedes, supersededBy) must be a valid slug
+# and must not be this bundle. Whether the named bundle exists is checked by the cross-bundle gate.
+def _checked_bundle_name(raw: Any, *, label: str, bundle_slug: str) -> str:
+    if not isinstance(raw, str):
+        raise ReleaseError(f"{label} must be a release slug string, got {raw!r}")
+    try:
+        name = _validate_slug(raw)
+    except ReleaseUsageError as exc:
+        raise ReleaseError(f"{label}: {exc}") from exc
+    if name == bundle_slug:
+        raise ReleaseError(f"{label} cannot name this bundle ({name})")
+    return name
+
+
+def _parse_supersede_ref(raw: Any, *, label: str, bundle_dir: Path, bundle_slug: str) -> tuple[str, str]:
+    """(bundle, 02-code/<file>) from {"bundle": ..., "file": ...}; the file is normalised like the code entries."""
+    if not isinstance(raw, dict):
+        raise ReleaseError(f"{label} must be an object with 'bundle' and 'file'")
+    name = _checked_bundle_name(raw.get("bundle"), label=f"{label}.bundle", bundle_slug=bundle_slug)
+    raw_file = raw.get("file")
+    if not isinstance(raw_file, str):
+        raise ReleaseError(f"{label}.file must be a string path under 02-code/")
+    rel, _path = _resolve_section_file(bundle_dir, "02-code", raw_file, require_on_disk=False)
+    return name, rel
+
+
 def _load_and_validate_manifest(
     bundle_dir: Path,
     expected_slug: str,
@@ -650,6 +685,18 @@ def _load_and_validate_manifest(
             if app_id not in apps:
                 apps.append(app_id)
 
+    # ASHARIF 2026-11-30: optional bundle order (after). Unknown names are refused by the cross-bundle gate.
+    raw_after = manifest.get("after")
+    if raw_after is not None:
+        if not isinstance(raw_after, list):
+            raise ReleaseError("release.json 'after' must be a list of release slugs")
+        seen_after: list[str] = []
+        for item in raw_after:
+            name = _checked_bundle_name(item, label="release.json 'after' entry", bundle_slug=expected_slug)
+            if name in seen_after:
+                raise ReleaseError(f"release.json 'after' lists {name!r} twice")
+            seen_after.append(name)
+
     steps: list[BundleStep] = []
     inferred_schemas: list[str] = list(declared_schemas)
     seen_files: set[str] = set()
@@ -672,6 +719,8 @@ def _load_and_validate_manifest(
             if rel_key in seen_files:
                 raise ReleaseError(f"duplicate bundle file reference in release.json: {rel_file}")
             seen_files.add(rel_key)
+            if section != "code" and ("supersedes" in entry or "supersededBy" in entry):
+                raise ReleaseError(f"release.json '{section}[{idx}]': supersedes and supersededBy are allowed only on code entries")
             if section == "code":
                 raw_type = entry.get("objectType")
                 raw_name = entry.get("objectName")
@@ -688,6 +737,31 @@ def _load_and_validate_manifest(
                         raise ReleaseError(f"release.json 'code[{idx}]' mode 'patch' requires a 64-char hex baseSha256")
                 elif base_sha is not None and (not isinstance(base_sha, str) or SHA256_RE.fullmatch(base_sha) is None):
                     raise ReleaseError(f"release.json 'code[{idx}].baseSha256' must be 64-char hex when present")
+                # ASHARIF 2026-11-30: supersedes (one object or a list) and supersededBy (one object), shape only
+                supersedes_raw = entry.get("supersedes")
+                supersedes_refs: list[tuple[str, str]] = []
+                if supersedes_raw is not None:
+                    items = [supersedes_raw] if isinstance(supersedes_raw, dict) else supersedes_raw
+                    if not isinstance(items, list) or not items:
+                        raise ReleaseError(
+                            f"release.json 'code[{idx}].supersedes' must be an object or a non-empty list of objects"
+                        )
+                    for item in items:
+                        ref = _parse_supersede_ref(
+                            item, label=f"release.json 'code[{idx}].supersedes'", bundle_dir=bundle_dir, bundle_slug=expected_slug
+                        )
+                        if ref in supersedes_refs:
+                            raise ReleaseError(f"release.json 'code[{idx}].supersedes' lists {ref[0]}/{ref[1]} twice")
+                        supersedes_refs.append(ref)
+                superseded_by_raw = entry.get("supersededBy")
+                superseded_by = None
+                if superseded_by_raw is not None:
+                    superseded_by = _parse_supersede_ref(
+                        superseded_by_raw,
+                        label=f"release.json 'code[{idx}].supersededBy'",
+                        bundle_dir=bundle_dir,
+                        bundle_slug=expected_slug,
+                    )
                 steps.append(BundleStep(
                     section=section,
                     schema=schema,
@@ -697,6 +771,8 @@ def _load_and_validate_manifest(
                     object_name=raw_name,
                     mode=mode,
                     base_sha256=base_sha,
+                    supersedes=tuple(supersedes_refs),
+                    superseded_by=superseded_by,
                 ))
             else:
                 step_objects: tuple[tuple[str, str], ...] = ()
@@ -1762,7 +1838,11 @@ def _bundle_fingerprints(
     app_dirs: Mapping[int, Path] | None = None,
 ) -> tuple[dict[str, str], dict[int, str]]:
     """ASHARIF 2026-11-25: current fingerprints of the applied sections (verify excluded) and of each app."""
-    current = {s.rel_file: text_sha256(_step_text(s, step_texts)) for s in steps if s.section != "verify"}
+    current = {
+        s.rel_file: text_sha256(_step_text(s, step_texts))
+        for s in steps
+        if s.section != "verify" and s.superseded_by is None
+    }
     app_shas: dict[int, str] = {}
     for app_id in apps:
         if (app_dirs or {}).get(app_id) is None:
@@ -1771,6 +1851,554 @@ def _bundle_fingerprints(
                 raise ReleaseError(conflict)
         app_shas[app_id] = app_source_sha256(repo_root, app_id, (app_dirs or {}).get(app_id))
     return current, app_shas
+
+
+# ASHARIF 2026-11-30: cross-bundle rules. Each bundle is checked against the other bundles' release.json files
+# and ORDER.txt only. Nothing here opens a database session, so check and run refuse before any SQLcl call.
+ORDER_FILE = "ORDER.txt"
+
+
+@dataclass
+class BundleGate:
+    """Outcome of the cross-bundle checks: failures refuse check and run; notes are printed and kept in JSON."""
+
+    failures: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    duplicate_notes: list[str] = field(default_factory=list)
+
+
+class _GateRefused(ReleaseError):
+    """Cross-bundle refusal. check prints the gate in its plan layout; run reports it as a preflight refusal."""
+
+    def __init__(self, gate: BundleGate, superseded: Sequence[BundleStep]) -> None:
+        super().__init__("Preflight refused:\n  - " + "\n  - ".join(gate.failures))
+        self.gate = gate
+        self.superseded = list(superseded)
+
+
+def _object_key(schema: str, object_type: str | None, object_name: str | None) -> tuple[str, str, str]:
+    return (schema.upper(), (object_type or "").upper(), (object_name or "").upper())
+
+
+def _same_object(a: BundleStep, b: BundleStep) -> bool:
+    return _object_key(a.schema, a.object_type, a.object_name) == _object_key(b.schema, b.object_type, b.object_name)
+
+
+def _after_names(manifest: Mapping[str, Any]) -> list[str]:
+    raw = manifest.get("after")
+    return [item for item in raw if isinstance(item, str)] if isinstance(raw, list) else []
+
+
+def _dependency_slugs(manifest: Mapping[str, Any], steps: Sequence[BundleStep]) -> list[str]:
+    """Effective dependency set: the explicit after list, then every bundle a supersedes link names."""
+    out = _after_names(manifest)
+    for step in steps:
+        for bundle, _rel in step.supersedes:
+            if bundle not in out:
+                out.append(bundle)
+    return out
+
+
+def _superseded_json(steps: Sequence[BundleStep]) -> list[dict[str, Any]]:
+    return [
+        {"file": s.rel_file, "by": {"bundle": s.superseded_by[0], "file": s.superseded_by[1]}}
+        for s in steps
+        if s.superseded_by is not None
+    ]
+
+
+def _superseded_line(step: BundleStep) -> str:
+    assert step.superseded_by is not None
+    return f"    superseded  {step.rel_file}  (by {step.superseded_by[0]}/{step.superseded_by[1]})"
+
+
+def _load_other_bundles(
+    repo_root: Path, exclude: str | None
+) -> tuple[dict[str, tuple[dict[str, Any], list[BundleStep]]], dict[str, str]]:
+    """Every readable bundle under releases/ except exclude, and the reason each unreadable one was skipped."""
+    loaded: dict[str, tuple[dict[str, Any], list[BundleStep]]] = {}
+    unreadable: dict[str, str] = {}
+    releases_dir = repo_root / "releases"
+    if not releases_dir.is_dir():
+        return loaded, unreadable
+    for child in sorted(releases_dir.iterdir(), key=lambda p: p.name):
+        if child.name == exclude or child.is_symlink() or not child.is_dir() or not (child / "release.json").is_file():
+            continue
+        try:
+            manifest, steps, _schemas, _apps, _forbidden = _load_and_validate_manifest(child, child.name)
+        except (ReleaseError, ReleaseUsageError) as exc:
+            unreadable[child.name] = str(exc)
+            continue
+        loaded[child.name] = (manifest, steps)
+    return loaded, unreadable
+
+
+def _code_entry(loaded: Mapping[str, tuple[dict[str, Any], list[BundleStep]]], bundle: str, rel: str) -> BundleStep | None:
+    entry = loaded.get(bundle)
+    if entry is None:
+        return None
+    return next((s for s in entry[1] if s.section == "code" and s.rel_file == rel), None)
+
+
+def _supersede_hint(older: str, older_rel: str, newer: str, newer_rel: str) -> str:
+    return (
+        f'add this line to the code entry for "{older_rel}" in releases/{older}/release.json: '
+        f'"supersededBy": {{"bundle": "{newer}", "file": "{newer_rel}"}}'
+    )
+
+
+def _linked(a: BundleStep, a_bundle: str, b: BundleStep, b_bundle: str) -> bool:
+    return (
+        (b_bundle, b.rel_file) in a.supersedes
+        or (a_bundle, a.rel_file) in b.supersedes
+        or a.superseded_by == (b_bundle, b.rel_file)
+        or b.superseded_by == (a_bundle, a.rel_file)
+    )
+
+
+def _read_order_file(path: Path) -> list[str]:
+    """Slugs of releases/ORDER.txt in file order (blank lines and # comments ignored)."""
+    if path.is_symlink():
+        raise ReleaseError(f"releases/{ORDER_FILE} cannot be a symbolic link")
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ReleaseError(f"cannot read releases/{ORDER_FILE}: {exc}") from exc
+    order: list[str] = []
+    for number, raw in enumerate(lines, start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        try:
+            name = _validate_slug(line)
+        except ReleaseUsageError as exc:
+            raise ReleaseError(f"releases/{ORDER_FILE} line {number}: {exc}") from exc
+        if name in order:
+            raise ReleaseError(f"releases/{ORDER_FILE} lists {name} twice (line {number})")
+        order.append(name)
+    return order
+
+
+def _bundle_gate(
+    repo_root: Path,
+    slug: str,
+    env: str,
+    manifest: Mapping[str, Any],
+    steps: Sequence[BundleStep],
+) -> BundleGate:
+    """Offline checks for one bundle: supersedes links both ways, duplicate objects, order gate and ORDER.txt."""
+    gate = BundleGate()
+    others, unreadable = _load_other_bundles(repo_root, slug)
+    loaded: dict[str, tuple[dict[str, Any], list[BundleStep]]] = {slug: (dict(manifest), list(steps)), **others}
+    for name, reason in sorted(unreadable.items()):
+        gate.notes.append(f"releases/{name} was skipped by the cross-bundle checks: {reason}")
+
+    # 1. supersedes from this bundle (this entry is the newer one)
+    for step in steps:
+        for target, rel in step.supersedes:
+            label = f"{step.rel_file} supersedes {target}/{rel}"
+            if target in unreadable:
+                gate.failures.append(f"{label}, but releases/{target}/release.json is unreadable: {unreadable[target]}")
+            elif target not in others:
+                gate.failures.append(f"{label}, but releases/{target} does not exist")
+            else:
+                older = _code_entry(loaded, target, rel)
+                if older is None:
+                    gate.failures.append(f"{label}, but releases/{target}/release.json has no code entry {rel}")
+                elif not _same_object(step, older):
+                    gate.failures.append(
+                        f"{label}, but that entry is {older.schema}.{older.object_name} ({older.object_type}), "
+                        f"not {step.schema}.{step.object_name} ({step.object_type})"
+                    )
+                elif older.superseded_by is not None and older.superseded_by != (slug, step.rel_file):
+                    gate.failures.append(
+                        f"{label}, but releases/{target}/{rel} is superseded by "
+                        f"{older.superseded_by[0]}/{older.superseded_by[1]}"
+                    )
+                elif older.superseded_by is None and others[target][0].get("status") != "deployed":
+                    # ASHARIF 2026-11-30: a draft older bundle needs both sides; a deployed one only supersedes.
+                    gate.failures.append(
+                        f"{label}: both sides are required while releases/{target} is not deployed; "
+                        + _supersede_hint(target, rel, slug, step.rel_file)
+                    )
+
+    # 2. supersededBy from this bundle (this entry is the older one)
+    for step in steps:
+        if step.superseded_by is None:
+            continue
+        target, rel = step.superseded_by
+        label = f"{step.rel_file} is superseded by {target}/{rel}"
+        if target in unreadable:
+            gate.failures.append(f"{label}, but releases/{target}/release.json is unreadable: {unreadable[target]}")
+        elif target not in others:
+            gate.failures.append(f"{label}, but releases/{target} does not exist")
+        else:
+            newer = _code_entry(loaded, target, rel)
+            if newer is None:
+                gate.failures.append(f"{label}, but releases/{target}/release.json has no code entry {rel}")
+            elif not _same_object(step, newer):
+                gate.failures.append(f"{label}, but that entry is a different object")
+            elif (slug, step.rel_file) not in newer.supersedes:
+                gate.failures.append(
+                    f"{label}, but that entry's supersedes does not name {slug}/{step.rel_file}; "
+                    f'add "supersedes": [{{"bundle": "{slug}", "file": "{step.rel_file}"}}] to it'
+                )
+
+    # 3. supersedes in other bundles that name an entry of this bundle (this entry is the older one)
+    for other_name, (_other_manifest, other_steps) in others.items():
+        for newer in other_steps:
+            for target, rel in newer.supersedes:
+                if target != slug:
+                    continue
+                mine = _code_entry(loaded, slug, rel)
+                if mine is None:
+                    continue  # the other bundle's own check reports the missing entry
+                if not _same_object(mine, newer):
+                    gate.failures.append(
+                        f"{other_name}/{newer.rel_file} supersedes {slug}/{rel}, but that entry is a different object"
+                    )
+                elif mine.superseded_by == (other_name, newer.rel_file):
+                    continue
+                elif mine.superseded_by is not None:
+                    gate.failures.append(
+                        f"{other_name}/{newer.rel_file} supersedes {slug}/{rel}, but {rel} is superseded by "
+                        f"{mine.superseded_by[0]}/{mine.superseded_by[1]}"
+                    )
+                elif manifest.get("status") != "deployed":
+                    gate.failures.append(
+                        f"{other_name}/{newer.rel_file} supersedes {rel} here; both sides are required while "
+                        f"releases/{slug} is not deployed: " + _supersede_hint(slug, rel, other_name, newer.rel_file)
+                    )
+
+    # 4. the same object in another open bundle: refuse when the content differs, note when it is identical
+    digests: dict[Path, str | None] = {}
+
+    def _digest(step: BundleStep) -> str | None:
+        if step.path not in digests:
+            try:
+                digests[step.path] = text_sha256(step.path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError):
+                digests[step.path] = None
+        return digests[step.path]
+
+    conflicts: dict[tuple[str, str, str], tuple[str, list[str]]] = {}
+    for step in steps:
+        if step.section != "code" or step.superseded_by is not None or not step.object_name:
+            continue
+        key = _object_key(step.schema, step.object_type, step.object_name)
+        label = f"{step.schema}.{step.object_name} ({step.object_type})"
+        for other_name, (other_manifest, other_steps) in others.items():
+            if other_manifest.get("status") == "deployed":
+                continue
+            for other in other_steps:
+                if other.section != "code" or other.superseded_by is not None or not other.object_name:
+                    continue
+                if _object_key(other.schema, other.object_type, other.object_name) != key:
+                    continue
+                if _linked(step, slug, other, other_name):
+                    continue
+                mine_sha, other_sha = _digest(step), _digest(other)
+                if mine_sha is None or other_sha is None:
+                    gate.notes.append(f"{label}: could not read {step.rel_file} or {other_name}/{other.rel_file} for the duplicate check")
+                elif mine_sha == other_sha:
+                    note = f"{label} is also installed by {other_name}/{other.rel_file} with identical content"
+                    gate.notes.append(note)
+                    gate.duplicate_notes.append(note)
+                else:
+                    conflicts.setdefault(key, (label, []))[1].append(f"{other_name}/{other.rel_file}")
+    for label, files in conflicts.values():
+        gate.failures.append(
+            f"{label} is also installed by {', '.join(files)} with different content: "
+            "mark one as superseded (supersedes/supersededBy) or remove one copy"
+        )
+
+    # 4b. ASHARIF 2026-11-30 (review of #45): the same object in a deployed bundle. A deployed bundle never runs
+    # again, so draft-vs-draft links cannot protect it: an older draft snapshot would overwrite production.
+    # A copy that differs from the latest deployed copy must name it in supersedes (one side is enough).
+    if manifest.get("status") != "deployed":
+        for step in steps:
+            if step.section != "code" or step.superseded_by is not None or not step.object_name:
+                continue
+            key = _object_key(step.schema, step.object_type, step.object_name)
+            label = f"{step.schema}.{step.object_name} ({step.object_type})"
+            deployed_copies: list[tuple[str, str, BundleStep]] = []
+            for other_name, (other_manifest, other_steps) in others.items():
+                if other_manifest.get("status") != "deployed":
+                    continue
+                at = str(other_manifest.get("deployedAt") or "")
+                for other in other_steps:
+                    if other.section == "code" and other.superseded_by is None and other.object_name and (
+                        _object_key(other.schema, other.object_type, other.object_name) == key
+                    ):
+                        deployed_copies.append((at, other_name, other))
+            if not deployed_copies:
+                continue
+            at, latest_name, latest = max(deployed_copies, key=lambda item: (item[0], item[1]))
+            if (latest_name, latest.rel_file) in step.supersedes:
+                continue
+            mine_sha, latest_sha = _digest(step), _digest(latest)
+            if mine_sha is not None and mine_sha == latest_sha:
+                note = f"{label} is identical to the deployed copy {latest_name}/{latest.rel_file}"
+                gate.notes.append(note)
+                gate.duplicate_notes.append(note)
+                continue
+            gate.failures.append(
+                f"{label} differs from the latest deployed copy {latest_name}/{latest.rel_file} "
+                f"(deployed {at or 'at an unknown time'}). If {step.rel_file} is the newer version, add this to its "
+                f'code entry: "supersedes": [{{"bundle": "{latest_name}", "file": "{latest.rel_file}"}}]; '
+                "if it is an older snapshot, remove it from this bundle or re-collect it"
+            )
+
+    # 4c. ASHARIF 2026-11-30 (review of #45): a bundle whose release.json cannot be read may hold another copy.
+    # Fail closed when its raw JSON names the same object (or cannot be parsed at all).
+    mine_keys = {
+        _object_key(s.schema, s.object_type, s.object_name): s
+        for s in steps
+        if s.section == "code" and s.superseded_by is None and s.object_name
+    }
+    for name in sorted(unreadable):
+        try:
+            raw = json.loads((repo_root / "releases" / name / "release.json").read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            gate.failures.append(f"releases/{name}/release.json cannot be parsed, so it cannot be checked for duplicates: {exc}")
+            continue
+        if not isinstance(raw, dict) or raw.get("status") == "deployed":
+            continue
+        for entry in raw.get("code") or []:
+            if not isinstance(entry, dict):
+                continue
+            key = _object_key(str(entry.get("schema") or ""), str(entry.get("objectType") or ""), str(entry.get("objectName") or ""))
+            if key in mine_keys:
+                gate.failures.append(
+                    f"releases/{name} (unreadable) also lists {key[0]}.{key[2]} ({key[1]}) in {entry.get('file')}; "
+                    "fix that bundle's release.json so the duplicate check can compare it"
+                )
+
+    # 4d. a superseded step is not applied; the bundle's other steps see whatever version is live.
+    if any(s.superseded_by is not None for s in steps):
+        gate.notes.append(
+            "superseded steps are not applied from this bundle; its other steps compile against whatever version of "
+            "those objects is live (the newer bundle's once it has run). Use 'after' if they need the newer version first"
+        )
+
+    # 5. the env order gate: every 'after' dependency must already have run on this environment (or be deployed).
+    # ASHARIF 2026-11-30 (review of #45): supersedes does not gate a run. A superseded step is never applied, so
+    # the older bundle cannot overwrite the newer copy in either order, and an abandoned draft must not block.
+    deps = _dependency_slugs(manifest, steps)
+    for dep in _after_names(manifest):
+        if dep in unreadable:
+            gate.failures.append(f"after names {dep}, but releases/{dep}/release.json is unreadable: {unreadable[dep]}")
+        elif dep not in others:
+            gate.failures.append(f"after names {dep}, but releases/{dep} does not exist")
+    for dep in _after_names(manifest):
+        if dep not in others or others[dep][0].get("status") == "deployed":
+            continue
+        dep_dir = repo_root / "releases" / dep
+        try:
+            recorded = load_state(dep_dir, dep, env)
+        except StateError as exc:
+            gate.failures.append(f"{dep} must run on {env} before {slug} (after in release.json); {exc}")
+            continue
+        if recorded is None:
+            gate.failures.append(
+                f"{dep} must run on {env} before {slug} (after in release.json); "
+                f"releases/{dep}/state/{env}.json not found"
+            )
+
+    # 6. releases/ORDER.txt, when it exists, must list this bundle after its dependencies
+    order_path = repo_root / "releases" / ORDER_FILE
+    if order_path.is_file():
+        try:
+            order = _read_order_file(order_path)
+        except ReleaseError as exc:
+            gate.failures.append(str(exc))
+        else:
+            if slug not in order:
+                gate.failures.append(f"releases/{ORDER_FILE} does not list {slug}; add it with: release order --write")
+            else:
+                position = order.index(slug)
+                for dep in deps:
+                    if dep in order and order.index(dep) > position:
+                        gate.failures.append(
+                            f"releases/{ORDER_FILE} lists {slug} before its dependency {dep}; fix it with: release order --write"
+                        )
+    return gate
+
+
+def _other_bundle_copies(repo_root: Path, slug: str, schema: str, object_type: str, object_name: str) -> list[tuple[str, str]]:
+    """(bundle, file) of every code entry in another open bundle that installs the same object."""
+    others, _unreadable = _load_other_bundles(repo_root, slug)
+    key = _object_key(schema, object_type, object_name)
+    found: list[tuple[str, str]] = []
+    for other_name, (other_manifest, other_steps) in others.items():
+        if other_manifest.get("status") == "deployed":
+            continue
+        for other in other_steps:
+            if other.section == "code" and _object_key(other.schema, other.object_type, other.object_name) == key:
+                found.append((other_name, other.rel_file))
+    return found
+
+
+def _latest_deployed_copy(repo_root: Path, slug: str, schema: str, object_type: str, object_name: str) -> tuple[str, str] | None:
+    """ASHARIF 2026-11-30: (bundle, file) of the most recently deployed code entry for the object, if any."""
+    others, _unreadable = _load_other_bundles(repo_root, slug)
+    key = _object_key(schema, object_type, object_name)
+    best: tuple[str, str, str] | None = None
+    for other_name, (other_manifest, other_steps) in others.items():
+        if other_manifest.get("status") != "deployed":
+            continue
+        at = str(other_manifest.get("deployedAt") or "")
+        for other in other_steps:
+            if other.section == "code" and other.superseded_by is None and (
+                _object_key(other.schema, other.object_type, other.object_name) == key
+            ):
+                if best is None or (at, other_name) > (best[0], best[1]):
+                    best = (at, other_name, other.rel_file)
+    return (best[1], best[2]) if best else None
+
+
+def _bundle_is_closed(manifest: Mapping[str, Any], steps: Sequence[BundleStep]) -> bool:
+    """ASHARIF 2026-11-30: a bundle whose every step is superseded and that deploys no app has nothing to run."""
+    return bool(steps) and not manifest.get("apps") and all(s.superseded_by is not None for s in steps)
+
+
+def _topological_order(deps: Mapping[str, Sequence[str]], listed: Mapping[str, int]) -> list[str]:
+    """Dependencies first. Ties: ORDER.txt position (listed bundles first), then slug name order."""
+    pending = {name: set(items) for name, items in deps.items()}
+    dependents: dict[str, list[str]] = {name: [] for name in deps}
+    for name, items in deps.items():
+        for dep in items:
+            dependents[dep].append(name)
+
+    def rank(name: str) -> tuple[int, int, str]:
+        return (0, listed[name], name) if name in listed else (1, 0, name)
+
+    ready = [(rank(name), name) for name, items in pending.items() if not items]
+    heapq.heapify(ready)
+    order: list[str] = []
+    while ready:
+        _rank, name = heapq.heappop(ready)
+        order.append(name)
+        for dependent in dependents[name]:
+            pending[dependent].discard(name)
+            if not pending[dependent]:
+                heapq.heappush(ready, (rank(dependent), dependent))
+    if len(order) != len(deps):
+        remaining = {name for name, items in pending.items() if items}
+        current = min(remaining)
+        path = [current]
+        while True:
+            nxt = min(dep for dep in pending[current] if dep in remaining)
+            if nxt in path:
+                cycle = " -> ".join(path[path.index(nxt):] + [nxt])
+                break
+            path.append(nxt)
+            current = nxt
+        raise ReleaseError(f"release bundles depend on each other in a cycle: {cycle} (check after and supersedes)")
+    return order
+
+
+def _order_header(text: str) -> list[str]:
+    """The comment lines before the first slug in ORDER.txt (kept when the file is rewritten)."""
+    header: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("#"):
+            header.append(raw.rstrip())
+        elif line:
+            break
+    return header
+
+
+def cmd_order(repo_root: Path, *, env: str | None, write: bool, fmt: str) -> int:
+    """ASHARIF 2026-11-30: dependency order of every release bundle. Offline: no .env, no SQLcl."""
+    releases_dir = repo_root / "releases"
+    loaded, unreadable = _load_other_bundles(repo_root, None)
+    # ASHARIF 2026-11-30: an unreadable bundle cannot run anyway, so it is left out with a note,
+    # unless a readable bundle depends on it.
+    for name, reason in sorted(unreadable.items()):
+        print(f"NOTE: releases/{name} left out of the order: {reason}", file=sys.stderr)
+    deps: dict[str, list[str]] = {}
+    for name, (manifest, steps) in loaded.items():
+        items = _dependency_slugs(manifest, steps)
+        for dep in items:
+            if dep in unreadable:
+                raise ReleaseError(
+                    f"releases/{name} depends on {dep}, whose release.json is unreadable: {unreadable[dep]}"
+                )
+            if dep not in loaded:
+                raise ReleaseError(f"releases/{name} depends on {dep}, which has no bundle (after/supersedes in release.json)")
+        deps[name] = items
+    order_path = releases_dir / ORDER_FILE
+    listed_names = _read_order_file(order_path) if order_path.is_file() else []
+    for name in listed_names:
+        if name not in loaded and name not in unreadable:
+            raise ReleaseError(f"releases/{ORDER_FILE} names {name}, which has no bundle; remove the line or create the bundle")
+    order = _topological_order(deps, {name: index for index, name in enumerate(listed_names)})
+
+    rows: list[dict[str, Any]] = []
+    for name in order:
+        manifest = loaded[name][0]
+        if env is None:
+            needs_run = manifest.get("status") != "deployed"
+        elif env == "prod":
+            needs_run = manifest.get("status") != "deployed" and _load_env_state(releases_dir / name, name, "prod") is None
+        else:
+            needs_run = _load_env_state(releases_dir / name, name, env) is None
+        status = manifest.get("status")
+        if status != "deployed" and _bundle_is_closed(manifest, loaded[name][1]):
+            status, needs_run = "closed", False  # every step superseded: nothing left to run
+        rows.append({"slug": name, "status": status, "dependsOn": deps[name], "needsRun": needs_run})
+    shown = [row for row in rows if row["needsRun"]]
+
+    changes: list[str] = []
+    if write and unreadable:
+        raise ReleaseError(
+            f"releases/{ORDER_FILE} not written: fix the unreadable bundle(s) first ({', '.join(sorted(unreadable))}), "
+            "so the file keeps every bundle"
+        )
+    if write:
+        old_text = order_path.read_text(encoding="utf-8") if order_path.is_file() else ""
+        old_names: list[str] = []
+        if old_text:
+            try:
+                old_names = _read_order_file(order_path)
+            except ReleaseError:
+                old_names = []
+        header = _order_header(old_text)
+        lines = header + ([""] if header else []) + order
+        order_path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+        for name in order:
+            new_at = order.index(name) + 1
+            if name not in old_names:
+                changes.append(f"added {name} at line {new_at}")
+            elif old_names.index(name) + 1 != new_at:
+                changes.append(f"moved {name}: line {old_names.index(name) + 1} -> {new_at}")
+        changes.extend(f"removed {name} (no bundle)" for name in old_names if name not in order)
+
+    if fmt == "json":
+        print(json.dumps({
+            "schemaVersion": SCHEMA_VERSION,
+            "env": env,
+            "order": [{"number": i, **row} for i, row in enumerate(shown, start=1)],
+            "written": write,
+            "changes": changes,
+        }, indent=2))
+        return 0
+    title = "Release order (bundles not yet deployed):" if env is None else f"Release order, still to run on {env}:"
+    print(title)
+    if not shown:
+        print("  (none)")
+    for number, row in enumerate(shown, start=1):
+        depends = ", ".join(row["dependsOn"]) or "-"
+        print(f"  {number}- {row['slug']} [{row['status']}] (depends on: {depends})")
+    if write:
+        print(f"releases/{ORDER_FILE} written with {len(order)} bundle(s)")
+        for change in changes:
+            print(f"  {change}")
+        if not changes:
+            print("  no change")
+    return 0
 
 
 def _status_label(effective: str, mismatches: Sequence[str], total: int, has_staging: bool) -> str:
@@ -1874,7 +2502,9 @@ def cmd_status(
     manifest, steps, _schemas, apps, _forbidden = _load_and_validate_manifest(bundle_dir, slug)
     current, app_shas = _bundle_fingerprints(repo_root, steps, apps)
     states = {name: _load_env_state(bundle_dir, slug, name) for name in ENVIRONMENTS}
-    effective, _mismatches = effective_status(manifest, current, app_shas, states["staging"])
+    superseded_steps = [s for s in steps if s.superseded_by is not None]
+    superseded_files = [s.rel_file for s in superseded_steps]
+    effective, _mismatches = effective_status(manifest, current, app_shas, states["staging"], superseded=superseded_files)
 
     def mark(recorded: Any, sha: str, key: str) -> str:
         if not isinstance(recorded, dict):
@@ -1889,6 +2519,9 @@ def cmd_status(
             "item": f"app {app_id}",
             **{name: mark(((st or {}).get("apps") or {}).get(str(app_id)), sha, "sourceSha256") for name, st in states.items()},
         })
+    # ASHARIF 2026-11-30: a superseded step shows the same marker in every environment column
+    for step in superseded_steps:
+        rows.append({"item": step.rel_file, **{name: "superseded" for name in states}})
 
     drift: dict[str, list[str]] = {}
     if live and env:
@@ -1900,7 +2533,7 @@ def cmd_status(
         by_schema: dict[str, list[BundleStep]] = {}
         for step in steps:
             entry = recorded_steps.get(step.rel_file)
-            if step.section == "code" and isinstance(entry, dict) and entry.get("liveSha256"):
+            if step.superseded_by is None and step.section == "code" and isinstance(entry, dict) and entry.get("liveSha256"):
                 by_schema.setdefault(step.schema, []).append(step)
         drifted: list[str] = []
         for schema, schema_steps in by_schema.items():
@@ -1938,6 +2571,7 @@ def cmd_status(
             "lastRuns": last_runs,
             "databases": databases,
             "rows": rows,
+            "superseded": _superseded_json(superseded_steps),
             "drift": drift,
         }, indent=2))
         return 0
@@ -1945,10 +2579,12 @@ def cmd_status(
     print("last runs: " + ", ".join(f"{name} {last_runs[name] or '-'}" for name in ENVIRONMENTS))
     print("databases: " + ", ".join(f"{name} {databases[name] or '-'}" for name in ENVIRONMENTS))
     width = max([len("STEP")] + [len(r["item"]) for r in rows]) + 2
-    print("STEP".ljust(width) + "DEV".ljust(9) + "STAGING".ljust(9) + "PROD")
+    print("STEP".ljust(width) + "DEV".ljust(12) + "STAGING".ljust(12) + "PROD")
     for row in rows:
-        print(row["item"].ljust(width) + row["dev"].ljust(9) + row["staging"].ljust(9) + row["prod"])
+        print(row["item"].ljust(width) + row["dev"].ljust(12) + row["staging"].ljust(12) + row["prod"])
     print("legend: ok = current version applied, old = an older version applied, - = never applied")
+    if superseded_steps:
+        print("superseded = a newer bundle replaces this step; it is never applied from this bundle")
     for name, files in drift.items():
         if files:
             for rel in files:
@@ -2559,6 +3195,21 @@ def cmd_collect(
             manifest.pop(key, None)
     _write_json_lf(manifest_path, manifest)
 
+    # ASHARIF 2026-11-30: the same object in another open bundle is a warning here; check and run refuse it.
+    for other_slug, other_file in _other_bundle_copies(repo_root, slug, schema, object_type, object_name):
+        print(
+            f"WARNING: {schema}.{object_name} ({object_type}) is also in {other_slug}/{other_file} (not deployed); "
+            "if both bundles install it, add supersedes/supersededBy to their code entries or remove one copy",
+            file=sys.stderr,
+        )
+    deployed_copy = _latest_deployed_copy(repo_root, slug, schema, object_type, object_name)
+    if deployed_copy is not None:
+        print(
+            f"NOTE: {schema}.{object_name} ({object_type}) was last deployed by {deployed_copy[0]}/{deployed_copy[1]}; "
+            "check and run refuse a different copy until its code entry names it: "
+            f'"supersedes": [{{"bundle": "{deployed_copy[0]}", "file": "{deployed_copy[1]}"}}]',
+            file=sys.stderr,
+        )
     msg = f"Collected {schema}.{object_name} ({object_type}, mode={mode}) -> releases/{slug}/{rel_entry_file}"
     if base_sha256:
         msg += f" (baseSha256={base_sha256[:12]}...)"
@@ -2666,7 +3317,14 @@ def _preflight_bundle(
     if manifest.get("status") == "deployed":
         raise ReleaseError(f"release bundle '{slug}' is already deployed and locked")
     _check_bundle_contents(steps, forbidden_patterns, step_texts=pinned_step_texts)
-    all_steps = list(steps)
+    # ASHARIF 2026-11-30: cross-bundle checks read release.json files only; they run before any database session.
+    superseded_steps = [s for s in steps if s.superseded_by is not None]
+    gate = _bundle_gate(repo_root, slug, env, manifest, steps)
+    if gate.failures:
+        raise _GateRefused(gate, superseded_steps)
+    # A superseded step is never applied: it leaves the apply set, drift candidates, fingerprints and checks.
+    all_steps = [s for s in steps if s.superseded_by is None]
+    superseded_files = [s.rel_file for s in superseded_steps]
     ddl_files = [s.rel_file for s in all_steps if s.section == "ddl"]
     env_state = None if env == "prod" else _load_env_state(bundle_dir, slug, env)
     staging_state = env_state if env == "staging" else _load_env_state(bundle_dir, slug, "staging")
@@ -2853,7 +3511,7 @@ def _preflight_bundle(
         apps_to_deploy = list(apps)
     staging_proof = "not-applicable"
     if env == "prod":
-        effective, mismatches = effective_status(manifest, current_shas, app_shas, staging_state)
+        effective, mismatches = effective_status(manifest, current_shas, app_shas, staging_state, superseded=superseded_files)
         if effective == "staged":
             staging_proof = "matched staging"
         else:
@@ -3006,6 +3664,9 @@ def _preflight_bundle(
         resume_changed=resume_changed,
         partial=partial,
         ddl_files=ddl_files,
+        superseded=superseded_steps,
+        gate_notes=gate.notes,
+        duplicate_notes=gate.duplicate_notes,
     )
 
 
@@ -3027,19 +3688,22 @@ def cmd_check(
     scratch_root = repo_root / "scratch"
     scratch_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="release-check-", dir=scratch_root) as tmp_dir:
-        pre = _preflight_bundle(
-            repo_root,
-            slug,
-            env,
-            allow_existing=allow_existing,
-            confirm_target=None,
-            values=values,
-            runner=runner,
-            work_dir=Path(tmp_dir),
-            env_file_path=env_file_path,
-            full=full,
-            resume=resume,
-        )
+        try:
+            pre = _preflight_bundle(
+                repo_root,
+                slug,
+                env,
+                allow_existing=allow_existing,
+                confirm_target=None,
+                values=values,
+                runner=runner,
+                work_dir=Path(tmp_dir),
+                env_file_path=env_file_path,
+                full=full,
+                resume=resume,
+            )
+        except _GateRefused as refusal:
+            return _print_gate_refusal(slug, env, fmt, refusal)
     steps = pre.steps
     schemas = pre.schemas
     apps = pre.apps
@@ -3078,6 +3742,9 @@ def cmd_check(
         "apply": pre.to_apply,
         "skipped": pre.skipped,
         "drifted": pre.drifted,
+        "superseded": _superseded_json(pre.superseded),
+        "notes": pre.gate_notes,
+        "duplicateNotes": pre.duplicate_notes,
         "resumed": pre.resumed,
         "resumeChanged": pre.resume_changed,
         "appsToDeploy": pre.apps_to_deploy,
@@ -3107,6 +3774,8 @@ def cmd_check(
         # ASHARIF 2026-11-25: what this environment already holds (state/<env>.json)
         for line in _plan_lines(pre, slug, env, resume=resume):
             print(line)
+        for note in pre.gate_notes:
+            print(f"  NOTE: {note}")
         if env == "prod":
             print(f"  Staging proof: {pre.staging_proof}")
         if pre.unbacked_ords_steps:
@@ -3125,6 +3794,39 @@ def cmd_check(
     return 1 if failures else 0
 
 
+def _print_gate_refusal(slug: str, env: str, fmt: str, refusal: _GateRefused) -> int:
+    """check output when the cross-bundle gate refuses: same keys as a plan, nothing planned, no database."""
+    gate = refusal.gate
+    if fmt == "json":
+        print(json.dumps({
+            "schemaVersion": SCHEMA_VERSION,
+            "slug": slug,
+            "environment": env,
+            "passed": False,
+            "schemas": [],
+            "targets": {},
+            "steps": [],
+            "apps": [],
+            "apply": [],
+            "skipped": [],
+            "drifted": [],
+            "superseded": _superseded_json(refusal.superseded),
+            "notes": gate.notes,
+            "duplicateNotes": gate.duplicate_notes,
+            "failures": gate.failures,
+        }, indent=2))
+        return 1
+    print(f"Release check: {slug} -> {env}")
+    for note in gate.notes:
+        print(f"  NOTE: {note}")
+    for step in refusal.superseded:
+        print(_superseded_line(step))
+    print("  FAILURES:")
+    for msg in gate.failures:
+        print(f"    * {msg}")
+    return 1
+
+
 def _plan_lines(pre: PreflightResult, slug: str, env: str, *, resume: bool) -> list[str]:
     """ASHARIF 2026-11-25: what this run applies and skips, and why, for check and run output."""
     resumed_set = set(pre.resumed)
@@ -3133,6 +3835,9 @@ def _plan_lines(pre: PreflightResult, slug: str, env: str, *, resume: bool) -> l
         f"  State for {env}: apply {len(pre.to_apply)}, skip {len(plain_skipped)}, "
         f"resume-skip {len(pre.resumed)}, drift {len(pre.drifted)}"
     ]
+    # ASHARIF 2026-11-30: superseded steps are listed, never applied
+    for step in pre.superseded:
+        lines.append(_superseded_line(step))
     drifted_set = set(pre.drifted)
     for rel in pre.to_apply:
         if rel in drifted_set:
@@ -3930,6 +4635,7 @@ def _record_run_state(
         run=run_info,
         at=at,
         commit=release_commit,
+        superseded=[s.rel_file for s in pre.superseded],
     )
     write_state(bundle_dir, env, new_state)
     if env == "staging" and not staging_mismatches(pre.current_shas, pre.app_shas, new_state):
@@ -4051,6 +4757,8 @@ def cmd_run(
                     )
                 for line in _plan_lines(pre, slug, env, resume=resume):
                     _say(line)
+                for note in pre.gate_notes:
+                    _say(f"  NOTE: {note}")
                 manifest = pre.manifest
                 manifest_baseline = json.loads(json.dumps(manifest))
                 steps = pre.steps
@@ -4704,6 +5412,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_adopt.add_argument("--dry-run", action="store_true", help="Print what would be recorded; write nothing")
     p_adopt.add_argument("--format", choices=("text", "json"), default="text")
 
+    # ASHARIF 2026-11-30: bundle order across releases/ (offline; --write rewrites releases/ORDER.txt)
+    p_order = sub.add_parser("order", help="Dependency order of release bundles (offline; --write rewrites ORDER.txt)")
+    p_order.add_argument("--env", choices=ENVIRONMENTS, help="Only bundles that still need to run on this environment")
+    p_order.add_argument("--write", action="store_true", help="Rewrite releases/ORDER.txt with every bundle in order")
+    p_order.add_argument("--format", choices=("text", "json"), default="text")
+
     p_run = sub.add_parser("run", help="Execute a release bundle (zero prompts; requires --confirm-target)")
     p_run.add_argument("bundle", help="Release slug or releases/<slug>")
     p_run.add_argument("--env", choices=ENVIRONMENTS, required=True)
@@ -4746,6 +5460,8 @@ def main(
             return cmd_list(repo_root, args.format)
         if args.subcommand == "new":
             return cmd_new(repo_root, args.slug)
+        if args.subcommand == "order":
+            return cmd_order(repo_root, env=args.env, write=args.write, fmt=args.format)
         if args.subcommand == "status":
             return cmd_status(
                 repo_root, args.bundle, fmt=args.format, live=args.live, env=args.env, environ=environ, runner=runner

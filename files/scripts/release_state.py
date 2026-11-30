@@ -166,11 +166,17 @@ def select_steps(
     return to_apply, skipped
 
 
+# ASHARIF 2026-11-30: a superseded step is never applied, so it is neither a mismatch nor a drift candidate.
 def staging_mismatches(
-    current: Mapping[str, str], app_shas: Mapping[int, str], staging_state: Mapping[str, Any] | None
+    current: Mapping[str, str],
+    app_shas: Mapping[int, str],
+    staging_state: Mapping[str, Any] | None,
+    *,
+    superseded: Iterable[str] = (),
 ) -> list[str]:
     """Bundle files and apps whose current fingerprint differs from what staging received."""
-    out = [rel for rel, sha in current.items() if _recorded_sha(staging_state, rel) != sha]
+    skip = set(superseded)
+    out = [rel for rel, sha in current.items() if rel not in skip and _recorded_sha(staging_state, rel) != sha]
     apps = (staging_state or {}).get("apps") or {}
     for app_id, sha in app_shas.items():
         entry = apps.get(str(app_id))
@@ -184,12 +190,14 @@ def effective_status(
     current: Mapping[str, str],
     app_shas: Mapping[int, str],
     staging_state: Mapping[str, Any] | None,
+    *,
+    superseded: Iterable[str] = (),
 ) -> tuple[str, list[str]]:
     """Status as the files show it: draft, staged, stale (staged but changed since) or deployed."""
     status = manifest.get("status")
     if status == "deployed":
         return "deployed", []
-    mismatches = staging_mismatches(current, app_shas, staging_state)
+    mismatches = staging_mismatches(current, app_shas, staging_state, superseded=superseded)
     if status == "staged":
         return ("stale", mismatches) if mismatches else ("staged", [])
     return "draft", mismatches
@@ -207,8 +215,13 @@ def merge_state(
     run: Mapping[str, Any],
     at: str,
     commit: str,
+    superseded: Iterable[str] = (),
 ) -> dict[str, Any]:
-    """New state after a successful run: applied files updated, skipped ones kept, removed ones dropped."""
+    """New state after a successful run: applied files updated, skipped ones kept, removed ones dropped.
+
+    A superseded file (ASHARIF 2026-11-30) is never applied here: its earlier record is kept unchanged and
+    no record is added for it.
+    """
     applied_set = set(applied)
     old_steps = (previous or {}).get("steps") or {}
     steps: dict[str, Any] = {}
@@ -219,6 +232,9 @@ def merge_state(
                 entry["liveSha256"] = live_hashes[rel_file]
             steps[rel_file] = entry
         elif isinstance(old_steps.get(rel_file), dict):
+            steps[rel_file] = dict(old_steps[rel_file])
+    for rel_file in superseded:
+        if rel_file not in steps and isinstance(old_steps.get(rel_file), dict):
             steps[rel_file] = dict(old_steps[rel_file])
     apps = {k: dict(v) for k, v in ((previous or {}).get("apps") or {}).items() if isinstance(v, dict)}
     for app_id, sha in app_shas_deployed.items():
