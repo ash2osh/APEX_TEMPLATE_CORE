@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -119,6 +120,9 @@ SECTION_DIRS = (
     ("verify", "04-verify"),
 )
 _GIT_ENV_DROP = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_NAMESPACE"})
+
+
+INTERRUPTED_MESSAGE = "interrupted (Ctrl-C or a termination signal)"
 
 
 class ReleaseError(RuntimeError):
@@ -726,7 +730,12 @@ def _load_and_validate_manifest(
                 raw_name = entry.get("objectName")
                 mode = entry.get("mode")
                 if not isinstance(raw_type, str) or raw_type.upper() not in set(SUPPORTED_OBJECT_TYPES.values()):
-                    raise ReleaseError(f"release.json 'code[{idx}].objectType' is invalid: {raw_type!r}")
+                    supported = ", ".join(sorted(set(SUPPORTED_OBJECT_TYPES.values())))
+                    raise ReleaseError(
+                        f"release.json 'code[{idx}].objectType' is invalid: {raw_type!r}. A code entry is one of "
+                        f"{supported}. Put GRANT statements after the closing '/' of the object's code file, "
+                        'or in a 01-ddl file listed under "ddl".'
+                    )
                 if not isinstance(raw_name, str) or ORACLE_IDENTIFIER.fullmatch(raw_name) is None:
                     raise ReleaseError(f"release.json 'code[{idx}].objectName' is invalid: {raw_name!r}")
                 if mode not in CODE_MODES:
@@ -4336,6 +4345,33 @@ def _invalid_set(items: Sequence[Mapping[str, Any]]) -> set[tuple[str, str]]:
 
 
 @contextlib.contextmanager
+def _interrupt_on_signals() -> Iterator[None]:
+    """ASHARIF 2026-11-30: during a run, SIGTERM and SIGHUP stop like Ctrl-C, so the run writes its record.
+
+    A signal that is ignored (nohup) stays ignored. Only the main thread can set handlers.
+    """
+
+    def interrupt(signum: int, frame: object) -> None:
+        raise KeyboardInterrupt
+
+    previous: dict[int, Any] = {}
+    for name in ("SIGTERM", "SIGHUP"):
+        signum = getattr(signal, name, None)
+        if signum is None or signal.getsignal(signum) == signal.SIG_IGN:
+            continue
+        try:
+            previous[signum] = signal.signal(signum, interrupt)
+        except ValueError:
+            break
+    try:
+        yield
+    finally:
+        for signum, handler in previous.items():
+            if handler is not None:
+                signal.signal(signum, handler)
+
+
+@contextlib.contextmanager
 def _acquire_release_lock(lock_path: Path, slug: str) -> Iterator[None]:
     lock_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
@@ -4504,6 +4540,14 @@ def _marker_sets(output: str, start_prefix: str, end_prefix: str) -> tuple[set[s
     return started, ended
 
 
+def _session_log(run_dir: Path) -> str:
+    log = run_dir / "sqlcl-output.log"
+    try:
+        return log.read_text(encoding="utf-8", errors="replace") if log.is_file() else ""
+    except OSError:
+        return ""
+
+
 def _failed_session_output(exc: BaseException) -> str:
     """SQLcl output of a failed driver: from the SqlclError, else its log file."""
     cause = exc.__cause__
@@ -4552,12 +4596,16 @@ def _run_marked_session(
     for step in session_steps:
         _say(f"      [{positions[step.rel_file]}/{total}] start    {step.rel_file}{_step_desc(step)}")
     started_at = time.monotonic()
-    failure: ReleaseError | None = None
+    failure: BaseException | None = None
     try:
         output = _run_driver(runner, target, run_dir, driver_name, driver_sql, phase=phase, environ=environ)
     except ReleaseError as exc:
         failure = exc
         output = _failed_session_output(exc)
+    except BaseException as exc:
+        # ASHARIF 2026-11-30: an interrupted session still says which files finished (run_sqlcl keeps the log).
+        failure = exc
+        output = _session_log(run_dir)
     started, ended = _marker_sets(output, start_prefix, end_prefix)
     finished.update(ended & {s.rel_file for s in session_steps})
     for step in session_steps:
@@ -5241,8 +5289,8 @@ def cmd_run(
                 _say(f"  Removed {partial_rel}: the release is now fully applied on {env}")
 
             outcome = "SUCCEEDED"
-    except Exception as exc:
-        error_message = str(exc)
+    except BaseException as exc:
+        error_message = INTERRUPTED_MESSAGE if isinstance(exc, KeyboardInterrupt) else str(exc)
         # ASHARIF 2026-11-25: keep the 01-ddl steps that finished, so `--resume` can skip them next time.
         if apply_started and pre_ref is not None and env in ("dev", "staging"):
             ddl_files = {s.rel_file for s in pre_ref.steps if s.section == "ddl"}
@@ -5505,22 +5553,23 @@ def main(
                 resume=args.resume,
             )
         if args.subcommand == "run":
-            return cmd_run(
-                repo_root,
-                args.bundle,
-                env=args.env,
-                confirm_target=args.confirm_target,
-                allow_existing=args.allow_existing,
-                skip_backup=args.skip_backup,
-                allow_unbacked_ords=args.allow_unbacked_ords,
-                report_arg=args.report_arg,
-                environ=environ,
-                runner=runner,
-                app_deployer=app_deployer,
-                full=args.full,
-                no_staging_proof=args.no_staging_proof,
-                resume=args.resume,
-            )
+            with _interrupt_on_signals():
+                return cmd_run(
+                    repo_root,
+                    args.bundle,
+                    env=args.env,
+                    confirm_target=args.confirm_target,
+                    allow_existing=args.allow_existing,
+                    skip_backup=args.skip_backup,
+                    allow_unbacked_ords=args.allow_unbacked_ords,
+                    report_arg=args.report_arg,
+                    environ=environ,
+                    runner=runner,
+                    app_deployer=app_deployer,
+                    full=args.full,
+                    no_staging_proof=args.no_staging_proof,
+                    resume=args.resume,
+                )
         raise ReleaseUsageError(f"unknown subcommand: {args.subcommand}")
     except ReleaseUsageError as exc:
         print(f"release error: {exc}", file=sys.stderr)
@@ -5528,6 +5577,9 @@ def main(
     except ReleaseError as exc:
         print(f"release refused: {exc}", file=sys.stderr)
         return 1
+    except KeyboardInterrupt:
+        print("release interrupted; see the report if the run had started", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":

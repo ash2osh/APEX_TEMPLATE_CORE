@@ -7,8 +7,10 @@ import io
 import json
 import os
 import re
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -2659,6 +2661,15 @@ class ReleaseBundleTests(unittest.TestCase):
         subprocess.run(["git", "commit", "-q", "-m", message], cwd=self.root, stdin=subprocess.DEVNULL,
                        check=True, capture_output=True)
 
+    def test_invalid_code_object_type_says_what_to_do(self) -> None:
+        bundle = self._make_state_bundle("bad-type-rel")
+        manifest = json.loads((bundle / "release.json").read_text(encoding="utf-8"))
+        manifest["code"][0]["objectType"] = "GRANT"
+        with self.assertRaisesRegex(
+            release.ReleaseError, r"(?s)invalid: 'GRANT'.*PACKAGE BODY.*after the closing '/'.*01-ddl"
+        ):
+            release._load_and_validate_manifest(bundle, "bad-type-rel", manifest_override=manifest)
+
     def test_manifest_accepts_staged_status(self) -> None:
         bundle = self._make_state_bundle("status-rel")
         manifest = json.loads((bundle / "release.json").read_text(encoding="utf-8"))
@@ -2849,6 +2860,66 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertEqual(json.loads((bundle / "release.json").read_text(encoding="utf-8"))["status"], "staged")
         self.assertIn("Removed releases/resume-rel/state/staging.partial.json", out)
         self.assertIn("[1/1] done     04-verify/001-smoke.sql", out)
+
+    def _interrupt_driver(self, driver_name: str, log: str | None = None):
+        """Patch the SQLcl runner so the named driver stops with Ctrl-C, optionally leaving partial output."""
+        real = release._run_driver
+
+        def stop(runner, target, run_dir, name, *args, **kwargs):
+            if name != driver_name:
+                return real(runner, target, run_dir, name, *args, **kwargs)
+            if log is not None:
+                run_dir.mkdir(parents=True, exist_ok=True)
+                (run_dir / "sqlcl-output.log").write_text(log, encoding="utf-8", newline="\n")
+            raise KeyboardInterrupt
+
+        return mock.patch.object(release, "_run_driver", stop)
+
+    def test_interrupt_after_ddl_writes_the_resume_record(self) -> None:
+        bundle = self._make_two_ddl_bundle("ctrlc-rel")
+        with self._interrupt_driver("release-verify.sql"):
+            code, _, err = self._stage("ctrlc-rel")
+        self.assertEqual(code, 130, err)
+        self.assertIn("release interrupted", err)
+        partial = json.loads((bundle / "state" / "staging.partial.json").read_text(encoding="utf-8"))
+        self.assertEqual(list(partial["steps"]), ["01-ddl/001-add-col.sql", "01-ddl/002-add-note.sql"])
+        self.assertIn("interrupted", partial["error"])
+        self.assertFalse((bundle / "state" / "staging.json").exists())
+        report = Path(re.search(r"Report:\s*(.+\.md)", err).group(1).strip()).read_text(encoding="utf-8")
+        self.assertIn("interrupted (Ctrl-C or a termination signal)", report)
+
+    def test_interrupt_inside_apply_records_only_finished_files(self) -> None:
+        bundle = self._make_two_ddl_bundle("ctrlc-apply-rel")
+        log = ("RELEASE_STEP_START:01-ddl/001-add-col.sql\nRELEASE_STEP_END:01-ddl/001-add-col.sql\n"
+               "RELEASE_STEP_START:01-ddl/002-add-note.sql\n")
+        with self._interrupt_driver("release-apply.sql", log):
+            code, out, err = self._stage("ctrlc-apply-rel")
+        self.assertEqual(code, 130, err)
+        self.assertIn("[1/3] done     01-ddl/001-add-col.sql", out)
+        self.assertIn("[2/3] FAILED   01-ddl/002-add-note.sql", out)
+        partial = json.loads((bundle / "state" / "staging.partial.json").read_text(encoding="utf-8"))
+        self.assertEqual(list(partial["steps"]), ["01-ddl/001-add-col.sql"])
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_termination_signals_become_keyboard_interrupt_during_a_run(self) -> None:
+        for signum in (signal.Signals["SIGTERM"], signal.Signals["SIGHUP"]):
+            with self.subTest(signal=signum):
+                previous = signal.getsignal(signum)
+                with self.assertRaises(KeyboardInterrupt):
+                    with release._interrupt_on_signals():
+                        os.kill(os.getpid(), signum)
+                        time.sleep(1)
+                self.assertEqual(signal.getsignal(signum), previous)
+
+    @unittest.skipIf(os.name == "nt", "POSIX signals")
+    def test_an_ignored_signal_stays_ignored(self) -> None:
+        hangup = signal.Signals["SIGHUP"]
+        previous = signal.signal(hangup, signal.SIG_IGN)
+        try:
+            with release._interrupt_on_signals():
+                self.assertEqual(signal.getsignal(hangup), signal.SIG_IGN)
+        finally:
+            signal.signal(hangup, previous)
 
     def test_resume_reapplies_a_finished_ddl_file_edited_since(self) -> None:
         bundle = self._make_two_ddl_bundle("resume-edit-rel")

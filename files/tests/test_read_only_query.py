@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import io
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -309,6 +310,73 @@ class ReadOnlyQueryGateTests(unittest.TestCase):
         self.assertIn("exit success rollback", lower)
         self.assertNotIn("\ncommit;", "\n" + lower)
         self.assertIn("ROQ_0123456789abcdef0123456789abcdef_SUCCESS", driver)
+
+    def test_driver_checks_unqualified_names_before_the_query(self) -> None:
+        target = Target("dev", "code-dev", "APP_DEPLOYER", "APP", "development")
+        driver = build_driver(
+            target, prepare_query('SELECT do_work, "doWork", t.status FROM orders t'),
+            "ROQ_0123456789abcdef0123456789abcdef",
+        )
+        lower = driver.casefold()
+
+        self.assertLess(lower.index("invalid_query_target"), lower.index("query_names_a_function"))
+        self.assertLess(lower.index("query_names_a_function"), lower.index("_data_begin"))
+        self.assertIn("ROQ_0123456789abcdef0123456789abcdef_F:", driver)
+        self.assertIn("'DO_WORK'", driver)
+        self.assertIn("'doWork'", driver)          # a quoted name keeps its case
+        self.assertNotIn("'STATUS'", driver)       # an alias-qualified column cannot call a function
+        self.assertNotIn("'ORDERS'", driver)       # a relation name is not a value
+        self.assertNotIn("'T'", driver)
+        self.assertIn("connect by nocycle", lower)
+        self.assertIn("db_link is not null", lower)
+
+    def test_function_check_splits_more_than_999_names(self) -> None:
+        target = Target("dev", "code-dev", "APP_DEPLOYER", "APP", "development")
+        names = ", ".join(f"c{index}" for index in range(1200))
+        driver = build_driver(
+            target, prepare_query(f"SELECT {names} FROM orders t"), "ROQ_0123456789abcdef0123456789abcdef"
+        )
+        for in_list in re.findall(r"IN \(('[^)]*)\)", driver):
+            self.assertLessEqual(in_list.count("'") // 2, 999)
+        self.assertIn("'C0'", driver)
+        self.assertIn("'C1199'", driver)
+
+    def test_no_function_check_without_unqualified_names(self) -> None:
+        target = Target("dev", "code-dev", "APP_DEPLOYER", "APP", "development")
+        driver = build_driver(
+            target, prepare_query("SELECT t.id, count(*) FROM orders t GROUP BY t.id"),
+            "ROQ_0123456789abcdef0123456789abcdef",
+        )
+        self.assertNotIn("QUERY_NAMES_A_FUNCTION", driver)
+
+    def test_run_query_reports_the_function_names(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fake = root / "fake_sqlcl.py"
+            fake.write_text(
+                "import pathlib,re,sys\n"
+                "driver=pathlib.Path(next(arg[1:] for arg in sys.argv[1:] if arg.startswith('@')))\n"
+                "source=driver.read_text(encoding='utf-8')\n"
+                "marker=re.search(r'(?m)^PROMPT (ROQ_[a-f0-9]{32})_IDENTITY_BEGIN$',source).group(1)\n"
+                "print(marker+'_F:DO_WORK')\n"
+                "print('ORA-01722: invalid number')\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            binary = install(root / "bin", f'exec "{Path(sys.executable).as_posix()}" "{fake.as_posix()}" "$@"\n')
+
+            with patch.dict(os.environ, fake_environment(binary)):
+                with self.assertRaisesRegex(QueryError, r"names a database function: DO_WORK.*alias\.column"):
+                    run_query(configured_values(), "dev", "code", "APP", "SELECT do_work FROM dual")
+
+    def test_expanded_literals_over_the_input_limit_still_build_a_driver(self) -> None:
+        target = Target("dev", "code-dev", "APP_DEPLOYER", "APP", "development")
+        prepared = prepare_query("SELECT '" + "\n" * 4000 + "' FROM dual")
+        self.assertGreater(len(prepared), 32768)
+
+        driver = build_driver(target, prepared, "ROQ_0123456789abcdef0123456789abcdef")
+
+        self.assertIn("_DATA_BEGIN", driver)
 
     def test_output_requires_unique_frames_matching_identity_and_complete_row_cap(self) -> None:
         target = Target("dev", "code-dev", "APP_DEPLOYER", "APP", "development")

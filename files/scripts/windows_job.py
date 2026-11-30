@@ -272,6 +272,7 @@ def _run_with_control_event(
         partial = _end(process, job)
         if isinstance(error, subprocess.TimeoutExpired):
             error.stdout = partial
+        error.sqlcl_output = partial or ""  # type: ignore[attr-defined]
         raise
     finally:
         if job is not None:
@@ -310,6 +311,7 @@ def _run_bounded(
                                text=False, **popen_options)
     if on_start is not None:
         on_start()
+    captured = bytearray()
     try:
         if job is not None:
             try:
@@ -326,7 +328,6 @@ def _run_bounded(
             raise subprocess.TimeoutExpired(command, timeout)
         process.stdin.write(input_text.encode(encoding, errors))
         process.stdin.close()
-        captured = bytearray()
         exceeded = threading.Event()
         reader_error: list[BaseException] = []
 
@@ -385,9 +386,10 @@ def _run_bounded(
             raise subprocess.TimeoutExpired(command, timeout, output=output)
         output = bytes(captured).decode(encoding, errors) if text_mode else bytes(captured)
         return subprocess.CompletedProcess(command, process.returncode, output, None)
-    except BaseException:
+    except BaseException as error:
         if process.poll() is None:
             _terminate_tree(process, job)
+        error.sqlcl_output = bytes(captured).decode(encoding, errors)  # type: ignore[attr-defined]
         raise
     finally:
         if job is not None:

@@ -412,9 +412,11 @@ def _run_bridge_bounded_posix(
             partial = bytes(captured).decode("utf-8", errors="replace")
             raise subprocess.TimeoutExpired(command, timeout_seconds, output=partial)
         returncode = process.wait()
-    except BaseException:
+    except BaseException as error:
         stop_tree()
         process.wait()
+        # ASHARIF 2026-11-30: what SQLcl printed before the interrupt, for run_sqlcl's log.
+        error.sqlcl_output = bytes(captured).decode("utf-8", errors="replace")  # type: ignore[attr-defined]
         raise
     finally:
         for signum, previous in previous_handlers.items():
@@ -541,6 +543,7 @@ def _run_bridge(
             output, _ = process.communicate()
             if isinstance(error, subprocess.TimeoutExpired):
                 error.stdout = output
+            error.sqlcl_output = output or ""  # type: ignore[attr-defined]
             raise
         finally:
             for signum, previous in previous_handlers.items():
@@ -597,6 +600,12 @@ def _run_pooled(
         if hasattr(pool, "fallback_reason"):
             pool.fallback_reason = telemetry["fallbackReason"]  # type: ignore[attr-defined]
         return None
+
+
+def _write_log(run_dir: Path, output: str) -> None:
+    descriptor = os.open(run_dir / "sqlcl-output.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as log_file:
+        log_file.write(output)
 
 
 def run_sqlcl(
@@ -734,12 +743,15 @@ def run_sqlcl(
         output = f"unable to start SQLcl: {error}\n"
         reason = "SQLcl could not be started"
         result = None
+    except BaseException as error:
+        # ASHARIF 2026-11-30: Ctrl-C or a termination signal. Keep what SQLcl printed, so a caller
+        # (release run) can see which files finished; the interrupt itself is passed on unchanged.
+        with contextlib.suppress(OSError):
+            _write_log(resolved_run, getattr(error, "sqlcl_output", ""))
+        raise
 
-    log_path = resolved_run / "sqlcl-output.log"
     try:
-        descriptor = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as log_file:
-            log_file.write(output)
+        _write_log(resolved_run, output)
     except OSError as error:
         raise SqlclError(f"could not preserve SQLcl diagnostics ({error})", resolved_run, output) from error
 
