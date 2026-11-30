@@ -2902,7 +2902,7 @@ class ReleaseBundleTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "POSIX signals")
     def test_termination_signals_become_keyboard_interrupt_during_a_run(self) -> None:
-        for signum in (signal.SIGTERM, signal.SIGHUP):
+        for signum in (signal.Signals["SIGTERM"], signal.Signals["SIGHUP"]):
             with self.subTest(signal=signum):
                 previous = signal.getsignal(signum)
                 with self.assertRaises(KeyboardInterrupt):
@@ -2913,12 +2913,13 @@ class ReleaseBundleTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "POSIX signals")
     def test_an_ignored_signal_stays_ignored(self) -> None:
-        previous = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        hangup = signal.Signals["SIGHUP"]
+        previous = signal.signal(hangup, signal.SIG_IGN)
         try:
             with release._interrupt_on_signals():
-                self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+                self.assertEqual(signal.getsignal(hangup), signal.SIG_IGN)
         finally:
-            signal.signal(signal.SIGHUP, previous)
+            signal.signal(hangup, previous)
 
     def test_resume_reapplies_a_finished_ddl_file_edited_since(self) -> None:
         bundle = self._make_two_ddl_bundle("resume-edit-rel")

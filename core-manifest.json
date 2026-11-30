@@ -711,7 +711,7 @@
     },
     {
       "path": "tests/test_release.py",
-      "sha256": "73df6000ef8955a5528d9efcedfe99cd1377ef454857b0254fee3213374fedc8",
+      "sha256": "3c5d87db3893c7c242a79f93db8f598e3eb3a72f60ce4137189fe381deb55d75",
       "executable": false
     },
     {
