@@ -31,8 +31,8 @@ SELECTIONS = {"none": (), "superpowers": ("superpowers",), "mattpocock": ("mattp
 APEX_26_2 = is_apex_26_2(Path(__file__).resolve().parents[1])
 CORE_SKILLS = {"apex-background", "apex-session-context", "apex-workflow-lifecycle", "apexlang-export-debugging",
                "building-apex-template-components", "chrome-devtools-mcp", "firefox-devtools-mcp", "initialize-project",
-               "optimizing-apex-task-inboxes", "safeguarding-apexlang-text-messages", "sqlcl-mcp-r0",
-               "sqlcl-script-path-debugging"} | (frozenset() if APEX_26_2 else {"install-uc-apx"})
+               "optimizing-apex-task-inboxes", "playwright-browser-testing", "safeguarding-apexlang-text-messages",
+               "sqlcl-mcp-r0", "sqlcl-script-path-debugging"} | (frozenset() if APEX_26_2 else {"install-uc-apx"})
 NAME = re.compile(r"[a-z][a-z0-9-]*\Z")
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 HASH = re.compile(r"[0-9a-f]{64}\Z")
