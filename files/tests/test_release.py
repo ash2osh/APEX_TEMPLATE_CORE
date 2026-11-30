@@ -2661,6 +2661,15 @@ class ReleaseBundleTests(unittest.TestCase):
         subprocess.run(["git", "commit", "-q", "-m", message], cwd=self.root, stdin=subprocess.DEVNULL,
                        check=True, capture_output=True)
 
+    def test_invalid_code_object_type_says_what_to_do(self) -> None:
+        bundle = self._make_state_bundle("bad-type-rel")
+        manifest = json.loads((bundle / "release.json").read_text(encoding="utf-8"))
+        manifest["code"][0]["objectType"] = "GRANT"
+        with self.assertRaisesRegex(
+            release.ReleaseError, r"(?s)invalid: 'GRANT'.*PACKAGE BODY.*after the closing '/'.*01-ddl"
+        ):
+            release._load_and_validate_manifest(bundle, "bad-type-rel", manifest_override=manifest)
+
     def test_manifest_accepts_staged_status(self) -> None:
         bundle = self._make_state_bundle("status-rel")
         manifest = json.loads((bundle / "release.json").read_text(encoding="utf-8"))

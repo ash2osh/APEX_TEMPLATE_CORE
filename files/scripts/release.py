@@ -730,7 +730,12 @@ def _load_and_validate_manifest(
                 raw_name = entry.get("objectName")
                 mode = entry.get("mode")
                 if not isinstance(raw_type, str) or raw_type.upper() not in set(SUPPORTED_OBJECT_TYPES.values()):
-                    raise ReleaseError(f"release.json 'code[{idx}].objectType' is invalid: {raw_type!r}")
+                    supported = ", ".join(sorted(set(SUPPORTED_OBJECT_TYPES.values())))
+                    raise ReleaseError(
+                        f"release.json 'code[{idx}].objectType' is invalid: {raw_type!r}. A code entry is one of "
+                        f"{supported}. Put GRANT statements after the closing '/' of the object's code file, "
+                        'or in a 01-ddl file listed under "ddl".'
+                    )
                 if not isinstance(raw_name, str) or ORACLE_IDENTIFIER.fullmatch(raw_name) is None:
                     raise ReleaseError(f"release.json 'code[{idx}].objectName' is invalid: {raw_name!r}")
                 if mode not in CODE_MODES:

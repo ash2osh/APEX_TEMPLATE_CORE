@@ -256,7 +256,7 @@
     },
     {
       "path": "scripts/release.py",
-      "sha256": "ec74eb297e51a2609cb63ed6a928748dd8192f6581b694c37df416547225a4eb",
+      "sha256": "ca8130172fd89de21448054f1273d9bf89c0efcc3be33b65b468ba26aacbe799",
       "executable": false
     },
     {
@@ -711,7 +711,7 @@
     },
     {
       "path": "tests/test_release.py",
-      "sha256": "0188917a9a7391eeb5f5c6ac7e9589e132aa9213c5e7d7a531c4fc65b3a31e4b",
+      "sha256": "73df6000ef8955a5528d9efcedfe99cd1377ef454857b0254fee3213374fedc8",
       "executable": false
     },
     {
