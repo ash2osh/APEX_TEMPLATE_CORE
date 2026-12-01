@@ -56,6 +56,10 @@ SQLCL_ERROR_RE = re.compile(r"(?m)^(?:(?:ORA-\d{5}|SP2-\d{4}|SQLcl Error):|Error
 # Drivers generated while it is active end without EXIT, so the long-lived SQLcl keeps running; a driver
 # generated without it keeps today's EXIT line. A failure still ends SQLcl through WHENEVER ... EXIT.
 POOLED_EPILOGUE_MARKER = "-- TEAM_POOLED_EPILOGUE"
+# ASHARIF 2026-12-01: a driver that holds release files starts with this line and runs under `sql -R 3`, which
+# makes SQLcl refuse HOST, SPOOL, SAVE and nested scripts whatever the file text looks like. (-R 4 would also stop
+# SQLcl reading the saved password.)
+RESTRICTED_DRIVER_MARKER = "-- TEAM_SQLCL_RESTRICTED"
 _active_pool: object | None = None
 _active_dispatch_stats: SessionDispatchStats | None = None
 
@@ -219,6 +223,15 @@ def _new_dispatch_evidence(driver: Path, phase: str | None, alias: str) -> dict:
         "poolFallback": False,
         "returncode": None,
     }
+
+
+def is_restricted_driver(driver: Path) -> bool:
+    """True when the first line of a generated driver asks SQLcl to run it with its commands restricted."""
+    try:
+        with driver.open(encoding="utf-8", errors="replace") as handle:
+            return handle.readline().rstrip("\r\n") == RESTRICTED_DRIVER_MARKER
+    except OSError:
+        return False
 
 
 def driver_epilogue(commit: bool) -> str:
@@ -576,7 +589,8 @@ def _run_pooled(
     except OSError:
         telemetry["fallbackReason"] = "pooled driver could not be inspected"
         return None
-    if not is_pooled_driver(text):
+    # A pooled SQLcl is started without restriction, so a restricted driver gets its own process.
+    if not is_pooled_driver(text) or is_restricted_driver(driver):
         telemetry["fallbackReason"] = "driver not eligible for pooling"
         return None
     from .sqlcl_pool import PoolUnavailable
@@ -704,7 +718,10 @@ def run_sqlcl(
                     # as_posix: the bridge compares the driver path with the run directory
                     # as strings, which only works when both use "/" (Git Bash accepts
                     # C:/dir/file); on Linux and macOS it is the same as str().
-                    [bash_command(), bridge.as_posix(), resolved_run.as_posix(), target.connection, resolved_driver.as_posix()],
+                    [
+                        bash_command(), bridge.as_posix(), resolved_run.as_posix(), target.connection,
+                        resolved_driver.as_posix(), *(["restricted"] if is_restricted_driver(resolved_driver) else []),
+                    ],
                     cwd=resolved_run,
                     env=child_environment,
                     timeout_seconds=effective_timeout,

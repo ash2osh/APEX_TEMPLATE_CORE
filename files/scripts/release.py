@@ -83,15 +83,17 @@ from .release_source import (
     _object_text_from_file, compute_source_sha256, normalize_source_for_hash, strip_plsql_code_type,
 )
 from .release_manifest import (
-    _BLOCK_END_LINE_RE, _EXPLICIT_CREATE_OWNER_RE, _PLSQL_BLOCK_OPEN_RE, _PLSQL_UNIT_TYPES, _Q_QUOTE_PAIRS,
-    _SQLCL_NON_SQL_RE, _START_DIRECTIVE_RE, _check_block_terminators, _check_bundle_contents,
-    _check_ddl_statement_terminated, _checked_bundle_name, _find_explicit_create_owners,
+    _ALLOWED_COMMAND_RE, _BLOCK_END_LINE_RE, _CONNECT_OR_SCRIPT_RE, _EXPLICIT_CREATE_OWNER_RE, _HEAD_TOKEN_RE, _PLSQL_BLOCK_OPEN_RE,
+    _PLSQL_HEAD_RE, _PLSQL_UNIT_TYPES, _Q_QUOTE_PAIRS, _QUERY_STRING_RE, _SQL_HEAD_RE, _SQLCL_NON_SQL_RE, _START_DIRECTIVE_RE,
+    _TRANSACTION_END_RE, _VERIFY_DYNAMIC_RE, _VERIFY_HEAD_RE, _check_block_terminators, _check_bundle_contents,
+    _check_ddl_statement_terminated, _check_sqlcl_commands, _checked_bundle_name, _find_explicit_create_owners,
     _load_and_validate_manifest, _load_env, _matches_pattern, _parse_supersede_ref, _resolve_env_file,
-    _resolve_schema_target, _scan_sql_text, _step_text,
+    _resolve_schema_target, _scan_sql_text, _skip_comment_or_quoted, _split_sqlcl_script, _statement_head,
+    _step_text,
 )
 from .release_session import (
-    _assert_matching_session_identity, _default_code_filename, _extract_framed_json, _failed_session_output,
-    _fetch_schema_objects, _format_collected_sql, _format_ddl_owner_relative, _format_source_as_ddl, _marker_sets,
+    _assert_matching_session_identity, _default_code_filename, _errored_steps, _extract_framed_json,
+    _failed_session_output, _fetch_schema_objects, _format_collected_sql, _format_ddl_owner_relative, _format_source_as_ddl, _marker_sets,
     _plsql_emit_clob_lines, _plsql_identity_lines, _preserve_sqlcl_failure_log, _render_fetch_objects_driver,
     _run_driver, _run_marked_session, _say, _session_log, _short_error, _source_text_for_hash, _sqlcl_child_env,
     _step_desc, _verify_live_identity,

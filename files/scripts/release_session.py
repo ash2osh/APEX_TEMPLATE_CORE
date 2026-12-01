@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .db_targets import Target, looks_like_production_identity
-from .sqlcl_session import SqlclError, SqlclTimeout, driver_epilogue
+from .sqlcl_session import SQLCL_ERROR_RE, SqlclError, SqlclTimeout, driver_epilogue
 from .release_base import (
     BundleStep, ReleaseError, _DDL_IDENT_PART, _TRIGGER_DISABLE_TAIL_RE, _TRIGGER_ENABLE_TAIL_RE, _clean_ddl_ident,
     _sql_literal, _utc_stamp,
@@ -406,6 +406,21 @@ def _marker_sets(output: str, start_prefix: str, end_prefix: str) -> tuple[set[s
     return started, ended
 
 
+def _errored_steps(output: str, start_prefix: str, end_prefix: str) -> set[str]:
+    """Steps whose own part of the output holds a database or client error."""
+    errored: set[str] = set()
+    current: str | None = None
+    for raw in output.splitlines():
+        line = raw.strip()
+        if line.startswith(start_prefix):
+            current = line[len(start_prefix):]
+        elif line.startswith(end_prefix):
+            current = None
+        elif current is not None and SQLCL_ERROR_RE.match(line):
+            errored.add(current)
+    return errored
+
+
 def _session_log(run_dir: Path) -> str:
     log = run_dir / "sqlcl-output.log"
     try:
@@ -473,6 +488,9 @@ def _run_marked_session(
         failure = exc
         output = _session_log(run_dir)
     started, ended = _marker_sets(output, start_prefix, end_prefix)
+    if failure is not None:
+        # ASHARIF 2026-12-01: an end marker after an error does not make the step finished (--resume would skip it).
+        ended -= _errored_steps(output, start_prefix, end_prefix)
     finished.update(ended & {s.rel_file for s in session_steps})
     for step in session_steps:
         if step.rel_file in ended:

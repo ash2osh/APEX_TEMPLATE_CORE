@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [ "$#" -ne 3 ]; then
-  printf 'SQLcl session requires a run directory, saved alias, and driver path\n' >&2
+if [ "$#" -ne 3 ] && { [ "$#" -ne 4 ] || [ "$4" != restricted ]; }; then
+  printf 'SQLcl session requires a run directory, saved alias, driver path and optionally "restricted"\n' >&2
   exit 2
 fi
 
@@ -29,4 +29,8 @@ case "$driver_path" in
     ;;
 esac
 
-invoke_sqlcl_safe "$working_directory" -name "$connection_alias" "@$driver_path"
+restriction=()
+if [ "$#" -eq 4 ]; then
+  restriction=(-R 3)
+fi
+invoke_sqlcl_safe "$working_directory" ${restriction[@]+"${restriction[@]}"} -name "$connection_alias" "@$driver_path"

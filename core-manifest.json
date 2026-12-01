@@ -251,12 +251,12 @@
     },
     {
       "path": "scripts/read_only_query.py",
-      "sha256": "1c95f0a2788d0dabfa4e8103c89670f8b2ff3da7a6421e020112167f25e39424",
+      "sha256": "57dd6c10142e1954a90895257fa5ac1169fc696756098b01a2671c168c357e67",
       "executable": false
     },
     {
       "path": "scripts/release.py",
-      "sha256": "d032e36352d167d545980613aee41e0e76c675ba29cb6ea4d5f320b07ea95f7d",
+      "sha256": "757f973b4bd662d4d36ad80c4327cb52add32aa888d4132dcb9efc34ddf7efd0",
       "executable": false
     },
     {
@@ -276,7 +276,7 @@
     },
     {
       "path": "scripts/release_drivers.py",
-      "sha256": "b70ff42bc6cb1e3799c5369208b9eb2b08d802c536b423dce5b6ec403da9d721",
+      "sha256": "aad92524dcaae8862952d12e58457f5e308ac28da8bc694bdf8e476288cd3eb5",
       "executable": false
     },
     {
@@ -291,7 +291,7 @@
     },
     {
       "path": "scripts/release_manifest.py",
-      "sha256": "896683c96b836f6dd54b99b7abe1ceef3213e3b95e1f38fe88c059d993ef4a31",
+      "sha256": "a657757187ea5b56d74e4969c2abb007e61a7a61da984e99aff57c9b8e28156c",
       "executable": false
     },
     {
@@ -311,7 +311,7 @@
     },
     {
       "path": "scripts/release_session.py",
-      "sha256": "a2542e1bfcb9b1611b95595035d361c69f8d2c051a3e9240b544537326309b1b",
+      "sha256": "b11ca3f0f7f3ab759004a95ac0f31f7eff64c226becafb8613a8414dd05f9b2c",
       "executable": false
     },
     {
@@ -361,12 +361,12 @@
     },
     {
       "path": "scripts/sqlcl_session.py",
-      "sha256": "4573a6ff2f6ee823eb4aa889d08cb2b233e26d227e412d41cc3687143dbdf4a9",
+      "sha256": "c00f45bac366f2d4f8535f2102b40cac647034684b83318178b73155219dfd37",
       "executable": false
     },
     {
       "path": "scripts/sqlcl_session.sh",
-      "sha256": "97560ba433e2f93421b850c0ac4eb9baea30f0dd2a3b3a16e0f44607d1406455",
+      "sha256": "74abd599acd3778d32e2effc09d8e524c1ad65129de1669af426041b7a72b756",
       "executable": true
     },
     {
@@ -761,7 +761,7 @@
     },
     {
       "path": "tests/test_read_only_query.py",
-      "sha256": "baa7c491655fe8043e0a8527355ab89713c837be3434a79c9b7a1e36f85bbbda",
+      "sha256": "0a8baab1a52a0e4f2ec15a651e4889d7926ecbcbe530caf97023dd9ad99189b4",
       "executable": false
     },
     {
@@ -771,12 +771,17 @@
     },
     {
       "path": "tests/test_release.py",
-      "sha256": "29992dba95eab46eb25ab5b3d8f428e2b139f54909d5e7e99d69f3566518dc0a",
+      "sha256": "758151c069180881a4be7c38d26de1e0b7e8ffc2c7c7b5b13dfa7e7e8a9e17da",
       "executable": false
     },
     {
       "path": "tests/test_release_modules.py",
       "sha256": "f1f61bdd4fff99089b0fccfe10ca2df0c03fb3df02c95de5439e0346ee42d90a",
+      "executable": false
+    },
+    {
+      "path": "tests/test_release_sqlcl_guard.py",
+      "sha256": "4aa7e2aeb40bfbf2a38d4ae292ddce5710b18aea68a4ac42636f1b4b3cdd589b",
       "executable": false
     },
     {

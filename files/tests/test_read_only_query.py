@@ -324,11 +324,49 @@ class ReadOnlyQueryGateTests(unittest.TestCase):
         self.assertIn("ROQ_0123456789abcdef0123456789abcdef_F:", driver)
         self.assertIn("'DO_WORK'", driver)
         self.assertIn("'doWork'", driver)          # a quoted name keeps its case
-        self.assertNotIn("'STATUS'", driver)       # an alias-qualified column cannot call a function
-        self.assertNotIn("'ORDERS'", driver)       # a relation name is not a value
-        self.assertNotIn("'T'", driver)
+        self.assertNotIn("o.object_name IN ('STATUS'", driver)  # qualified: looked up as a pair instead
+        self.assertIn("('T', 'STATUS')", driver)
+        self.assertIn("all_procedures", lower)
         self.assertIn("connect by nocycle", lower)
         self.assertIn("db_link is not null", lower)
+
+    def test_every_place_a_function_can_hide_is_looked_up(self) -> None:
+        """A relation list, TRIM(... FROM x) and an alias that is out of scope can all reach a function."""
+        target = Target("dev", "code-dev", "APP_DEPLOYER", "APP", "development")
+        marker = "ROQ_0123456789abcdef0123456789abcdef"
+        for query, expected in (
+            ("SELECT TRIM(BOTH FROM do_work) FROM dual", "'DO_WORK'"),
+            ("SELECT 1 FROM dual WHERE dummy IS DISTINCT FROM do_work", "'DO_WORK'"),
+            ("SELECT * FROM table_function", "'TABLE_FUNCTION'"),
+            ("SELECT pkg.plain FROM dual WHERE EXISTS (SELECT 1 FROM dual pkg)", "('PKG', 'PLAIN')"),
+            ("SELECT pkg . plain FROM dual, (SELECT 1 c FROM dual pkg) v", "('PKG', 'PLAIN')"),
+            ('SELECT "Pkg".plain FROM dual WHERE EXISTS (SELECT 1 FROM dual "Pkg")', "('Pkg', 'PLAIN')"),
+            ("SELECT a.b.c FROM a.b", "('A', 'B', 'C')"),
+        ):
+            with self.subTest(query=query):
+                driver = build_driver(target, prepare_query(query), marker)
+                self.assertIn(expected, driver)
+                self.assertLess(driver.index("QUERY_NAMES_A_FUNCTION"), driver.index("_DATA_BEGIN"))
+
+    def test_a_query_with_only_qualified_names_still_names_the_result_column(self) -> None:
+        """The outer SELECT reads `n`, which the first branch of the UNION has to provide."""
+        target = Target("dev", "code-dev", "APP_DEPLOYER", "APP", "development")
+        driver = build_driver(
+            target, prepare_query("SELECT app.orders.id FROM app.orders"), "ROQ_0123456789abcdef0123456789abcdef"
+        )
+        first = re.search(r"_F:' \|\| n FROM \((SELECT .*?) FROM ", driver).group(1)
+        self.assertTrue(first.endswith(" AS n"), first)
+
+    def test_qualified_check_splits_more_than_999_pairs(self) -> None:
+        target = Target("dev", "code-dev", "APP_DEPLOYER", "APP", "development")
+        columns = ", ".join(f"t.c{index}" for index in range(1200))
+        driver = build_driver(
+            target, prepare_query(f"SELECT {columns} FROM orders t"), "ROQ_0123456789abcdef0123456789abcdef"
+        )
+        for in_list in re.findall(r"IN \((\('[^;]*?\))\)", driver):
+            self.assertLessEqual(in_list.count("('"), 999)
+        self.assertIn("('T', 'C1199')", driver)
+        self.assertLess(max(len(line) for line in driver.splitlines() if "('T', " in line), 2500)
 
     def test_function_check_splits_more_than_999_names(self) -> None:
         target = Target("dev", "code-dev", "APP_DEPLOYER", "APP", "development")
@@ -341,10 +379,10 @@ class ReadOnlyQueryGateTests(unittest.TestCase):
         self.assertIn("'C0'", driver)
         self.assertIn("'C1199'", driver)
 
-    def test_no_function_check_without_unqualified_names(self) -> None:
+    def test_no_function_check_without_names_that_could_be_one(self) -> None:
         target = Target("dev", "code-dev", "APP_DEPLOYER", "APP", "development")
         driver = build_driver(
-            target, prepare_query("SELECT t.id, count(*) FROM orders t GROUP BY t.id"),
+            target, prepare_query("SELECT COUNT(*), SYSDATE FROM (SELECT 1 FROM (SELECT 2 FROM (SELECT 3)))"),
             "ROQ_0123456789abcdef0123456789abcdef",
         )
         self.assertNotIn("QUERY_NAMES_A_FUNCTION", driver)

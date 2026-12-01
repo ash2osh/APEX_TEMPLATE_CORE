@@ -436,9 +436,9 @@ def _check_block_terminators(step: BundleStep, masked_sql: str) -> None:
 
 # ASHARIF 2026-11-26: SQL*Plus / SQLcl lines that are not SQL statements and may follow the last statement.
 _SQLCL_NON_SQL_RE = re.compile(
-    r"(?i)^(?:PROMPT|REM|REMARK|WHENEVER)\b"
+    r"(?i)^(?:PRO(?:M(?:PT?)?)?|REM|REMARK|WHENEVER|SHOW?\s+ERR(?:ORS)?)\b"
     r"|^SET\s+(?:DEFINE|SQLBLANKLINES|SERVEROUTPUT|ECHO|FEEDBACK|VERIFY|TIMING|SQLPROMPT|PAGESIZE|LINESIZE"
-    r"|TRIMSPOOL|SQLFORMAT|SQLTERMINATOR|CONCAT|SCAN|HEADING|TERMOUT|SQLCASE|TAB|TRIMOUT|COLSEP|NULL|PAUSE|LONG)\b"
+    r"|TRIMSPOOL|SQLFORMAT|ENCODING|SQLTERMINATOR|CONCAT|SCAN|HEADING|TERMOUT|SQLCASE|TAB|TRIMOUT|COLSEP|NULL|PAUSE|LONG)\b"
 )
 
 
@@ -465,6 +465,246 @@ def _check_ddl_statement_terminated(step: BundleStep, masked_sql: str) -> None:
         f"{step.rel_file} line {number}: the last SQL statement is not terminated by ';' "
         "(the runner's COMMIT would join it; add the ';' or a '/' line)"
     )
+
+
+# ASHARIF 2026-12-01: what a release file may do. SQLcl splits a script into commands, SQL statements and PL/SQL
+# blocks, and these rules follow SQLcl 26.3: a ';' ends a SQL statement anywhere on a line and the rest of the line is
+# a new command; a command line is not read for quotes or comments; a '.' or '/' line ends a buffer; FORCE or NOFORCE
+# before a unit makes SQLcl end it at ';'. Anything that is not listed here is refused.
+_PLSQL_HEAD_RE = re.compile(
+    r"(?:BEGIN|DECLARE)\b|<<|WITH (?:FUNCTION|PROCEDURE)\b"
+    r"|CREATE(?: OR REPLACE)?(?: AND (?:RESOLVE|COMPILE)(?: NOFORCE)?)?(?: EDITIONABLE| NONEDITIONABLE)?"
+    r" (?:MLE MODULE|PACKAGE|PROCEDURE|FUNCTION|TRIGGER|TYPE|LIBRARY|JAVA)\b"
+)
+_SQL_HEAD_RE = re.compile(
+    r"\(|(?:SELECT|WITH|INSERT|UPDATE|DELETE|MERGE|CREATE|ALTER|DROP|GRANT|REVOKE|COMMENT|TRUNCATE|RENAME|COMMIT"
+    r"|ROLLBACK|SAVEPOINT|LOCK|CALL|EXPLAIN|ANALYZE|AUDIT|NOAUDIT|ASSOCIATE|DISASSOCIATE|PURGE|FLASHBACK"
+    r"|ADMINISTER|SET (?:TRANSACTION|ROLE|CONSTRAINTS?))\b"
+)
+_ALLOWED_COMMAND_RE = re.compile(
+    r"(?i)(?:"
+    r"(?:PRO(?:M(?:PT?)?)?|REM(?:ARK)?)(?:\s.*)?"
+    r"|(?:"
+    r"SHOW?\s+ERR(?:ORS)?(?:\s[^;]*)?"
+    r"|WHENEVER\s+(?:SQLERROR|OSERROR)\s+EXIT\s+(?:FAILURE|SQL\.SQLCODE)(?:\s+ROLLBACK)?"
+    r"|SET\s+(?:"
+    r"(?:DEF(?:INE)?|SCAN)\s+OFF"
+    r"|SQLBL(?:ANKLINES)?\s+ON"
+    r"|SERVEROUT(?:PUT)?\s+(?:ON|OFF)(?:\s+SIZE\s+(?:UNL(?:IMITED)?|\d+))?(?:\s+FOR(?:MAT)?\s+\w+)?"
+    r"|(?:ECHO|FEED(?:BACK)?|VER(?:IFY)?|TIMI(?:NG)?|TIME|TERM(?:OUT)?|HEA(?:DING)?|TRIMS(?:POOL)?|TRIM(?:OUT)?|TAB)"
+    r"\s+(?:ON|OFF)"
+    r"|(?:PAGES(?:IZE)?|LIN(?:ESIZE)?|LONG|LONGC(?:HUNKSIZE)?|FEED(?:BACK)?)\s+\d+"
+    r"|SQLFORMAT(?:\s+\w+)?"
+    r"|ENCODING\s+[\w-]+"
+    r"))\s*;?(?:\s*--.*)?"
+    r")"
+)
+# SQLcl's restricted mode leaves CONNECT and SCRIPT available, so they are refused on sight, wherever the line is.
+_CONNECT_OR_SCRIPT_RE = re.compile(
+    r"(?im)(?:^|;|\*/)[ \t]*(?:conn(?:e(?:c(?:t)?)?)?[ \t]+(?!by\b)(?:-|/(?!\*)|[^\s;,()'=:]*[/@])"
+    r"|script(?:[ \t]*$|[ \t]+\S+\.js\b))"
+)
+_HEAD_TOKEN_RE = re.compile(r"<<|\(|[A-Za-z_][A-Za-z0-9_$#]*")
+_VERIFY_HEAD_RE = re.compile(r"\(|(?:SELECT|WITH|BEGIN|DECLARE)\b|<<")
+# In the masked text a string that begins like a query reads 'Q' and any other string 'S'.
+_QUERY_STRING_RE = re.compile(r"(?is)(?:q'.|')\s*(?:SELECT|WITH)\b")
+_VERIFY_DYNAMIC_RE = re.compile(
+    r"(?i)\bEXECUTE\s+IMMEDIATE\b(?![\s(]*(?:N\s*)?'Q')"
+    r"""|\bDBMS_SQL"?\s*\.\s*"?EXECUTE\w*|\bEXEC_DDL_STATEMENT\b"""
+)
+_TRANSACTION_END_RE = re.compile(
+    r'(?i)(?<![\w$#."])(?:COMMIT|ROLLBACK)(?![\w$#"])|\bDBMS_TRANSACTION"?\s*\.\s*"?(?:COMMIT|ROLLBACK)\w*'
+)
+# A quoted name in upper case is the same object as the bare name, so the 04-verify rules have to see it.
+_SAME_AS_BARE_NAME_RE = re.compile(r'"[A-Z][A-Z0-9_$#]*"')
+# What `release run` reads in the SQLcl output to tell how far a session got.
+_RUNNER_MARKER_RE = re.compile(r"RELEASE_(?:STEP|VERIFY)_(?:START|END):|RELEASE_(?:VERIFY_OK|BATCH_APPLIED)(?!\w)")
+
+
+def _skip_comment_or_quoted(rel_file: str, text: str, start: int) -> int | None:
+    """The offset after the comment, string or quoted name that begins at `start`, or None when none does."""
+    if text.startswith("--", start):
+        end = text.find("\n", start)
+        return len(text) if end < 0 else end
+    closing = None
+    body = start
+    if text.startswith("/*", start):
+        closing, body = "*/", start + 2
+    elif text[start] in "qQ" and text.startswith("'", start + 1) and start + 2 < len(text):
+        before = text[max(start - 2, 0):start]
+        word = re.search(r"[\w$#]*\Z", before).group(0)
+        if word and word not in ("n", "N"):
+            raise ReleaseError(
+                f"{rel_file} line {text.count(chr(10), 0, start) + 1}: put a space before this quoted string; "
+                "SQLcl and the release check could read it differently"
+            )
+        delimiter = text[start + 2]
+        closing, body = _Q_QUOTE_PAIRS.get(delimiter, delimiter) + "'", start + 3
+    elif text[start] in "'\"":
+        closing, body = text[start], start + 1
+    if closing is None:
+        return None
+    # A doubled quote inside a string reads as two adjacent strings, which masks the same text.
+    end = text.find(closing, body)
+    if end < 0:
+        raise ReleaseError(
+            f"{rel_file} line {text.count(chr(10), 0, start) + 1}: a comment or quoted text is never closed"
+        )
+    return end + len(closing)
+
+
+def _statement_head(rel_file: str, text: str, start: int) -> str:
+    """The first words of the statement at `start`, upper-cased, comments left out."""
+    words: list[str] = []
+    index = start
+    while index < len(text) and len(words) < 9:
+        if text[index].isspace():
+            index += 1
+        elif text.startswith(("--", "/*"), index):
+            index = _skip_comment_or_quoted(rel_file, text, index)
+        else:
+            token = _HEAD_TOKEN_RE.match(text, index)
+            if token is None:
+                break
+            words.append(token.group(0).upper())
+            index = token.end()
+    return " ".join(words)
+
+
+def _split_sqlcl_script(rel_file: str, sql_text: str) -> list[tuple[str, int, str, str]]:
+    """(kind, line, head, text) for each command, SQL statement and PL/SQL block, as SQLcl splits a script.
+
+    `kind` is "command" (text is the whole line), "sql" or "plsql" (text has comments and quoted text removed).
+    """
+    text = sql_text.replace("\r\n", "\n").replace("\r", "\n")
+    segments: list[tuple[str, int, str, str]] = []
+    index = 0
+    while index < len(text):
+        if text[index].isspace():
+            index += 1
+            continue
+        if text.startswith(("--", "/*"), index):
+            index = _skip_comment_or_quoted(rel_file, text, index)
+            continue
+        end_of_line = text.find("\n", index)
+        end_of_line = len(text) if end_of_line < 0 else end_of_line
+        rest = text[index:end_of_line].strip()
+        if rest in ("/", "."):
+            index = end_of_line
+            continue
+        line = text.count("\n", 0, index) + 1
+        head = _statement_head(rel_file, text, index)
+        # SQLcl starts a statement only when its first word stands alone; "commit/*" or "select(" is a command line.
+        word = _HEAD_TOKEN_RE.match(text, index)
+        glued = (
+            word is not None and word.group(0) not in ("(", "<<")
+            and re.match(r"\s|;|--|\Z", text[word.end():word.end() + 2]) is None
+        )
+        if not glued and _PLSQL_HEAD_RE.match(head):
+            kind = "plsql"
+        elif not glued and _SQL_HEAD_RE.match(head):
+            kind = "sql"
+        else:
+            command = latest = rest
+            # SQLcl joins the next line to any command line that ends with '-', and so on while each joined line does.
+            while latest.endswith("-") and end_of_line < len(text):
+                start = end_of_line + 1
+                end_of_line = text.find("\n", start)
+                end_of_line = len(text) if end_of_line < 0 else end_of_line
+                latest = text[start:end_of_line].strip()
+                command = f"{command[:-1]} {latest}".strip()
+            segments.append(("command", line, head, command))
+            index = end_of_line
+            continue
+        masked: list[str] = []
+        while index < len(text):
+            if text[index] == "\n":
+                following = text.find("\n", index + 1)
+                following = len(text) if following < 0 else following
+                next_line = text[index + 1:following].strip()
+                if next_line in ("/", "."):
+                    index = following
+                    break
+                if next_line.startswith(("#", "@")):
+                    raise ReleaseError(
+                        f"{rel_file} line {text.count(chr(10), 0, index) + 2}: '{next_line[:40]}' runs a SQLcl "
+                        "command from inside a statement and is not allowed in a release bundle"
+                    )
+                masked.append("\n")
+                index += 1
+                continue
+            skipped = _skip_comment_or_quoted(rel_file, text, index)
+            if skipped is not None:
+                quoted = text[index:skipped]
+                if quoted.startswith(("'", "q'", "Q'")):
+                    stand_in = " 'Q' " if _QUERY_STRING_RE.match(quoted) else " 'S' "
+                elif _SAME_AS_BARE_NAME_RE.fullmatch(quoted):
+                    stand_in = quoted
+                else:
+                    stand_in = " "
+                masked.append(stand_in + "\n" * quoted.count("\n"))
+                index = skipped
+                continue
+            if kind == "sql" and text[index] == ";":
+                index += 1
+                break
+            masked.append(text[index])
+            index += 1
+        segments.append((kind, line, head, "".join(masked)))
+    return segments
+
+
+def _check_sqlcl_commands(step: BundleStep, sql_text: str) -> None:
+    """Refuse SQLcl commands that could leave the confirmed session or hide a failure; keep 04-verify read-only.
+
+    The target is verified once per session, so a file must not connect elsewhere, run host commands or scripts,
+    exit, continue after an error or change how SQLcl splits the script.
+    """
+    unix_text = sql_text.replace("\r\n", "\n").replace("\r", "\n")
+    forced = _CONNECT_OR_SCRIPT_RE.search(unix_text)
+    if forced is not None:
+        start = forced.start(0)
+        shown = unix_text[unix_text.rfind("\n", 0, start) + 1:].split("\n", 1)[0].strip()
+        raise ReleaseError(
+            f"{step.rel_file} line {unix_text.count(chr(10), 0, start) + 1}: '{shown[:60]}' is not allowed in a "
+            "release bundle (SQLcl CONNECT and SCRIPT; a line that starts this way is refused even inside a string "
+            "or comment, so reword it)"
+        )
+    marker = _RUNNER_MARKER_RE.search(unix_text)
+    if marker is not None:
+        raise ReleaseError(
+            f"{step.rel_file} line {unix_text.count(chr(10), 0, marker.start()) + 1}: '{marker.group(0)}' is a "
+            "progress marker of the release runner and may not appear in a release file"
+        )
+    for kind, line, head, text in _split_sqlcl_script(step.rel_file, sql_text):
+        if kind == "command":
+            if _ALLOWED_COMMAND_RE.fullmatch(text) is None:
+                raise ReleaseError(
+                    f"{step.rel_file} line {line}: '{text[:60]}' is not allowed in a release bundle. Besides SQL and "
+                    "PL/SQL a file may hold PROMPT, REM, SHOW ERRORS, WHENEVER ... EXIT FAILURE and single SET "
+                    "options such as SET DEFINE OFF; connecting, host commands, scripts, EXIT, SPOOL, EXEC and "
+                    "WHENEVER ... CONTINUE are refused"
+                )
+            continue
+        if step.section != "verify":
+            continue
+        if _VERIFY_HEAD_RE.match(head) is None:
+            raise ReleaseError(
+                f"{step.rel_file} line {line}: 04-verify is read-only; only SELECT, WITH and PL/SQL blocks are allowed"
+            )
+        dynamic = _VERIFY_DYNAMIC_RE.search(text)
+        if dynamic is not None:
+            raise ReleaseError(
+                f"{step.rel_file} line {line + text.count(chr(10), 0, dynamic.start())}: 04-verify is read-only; "
+                "dynamic SQL must be a query written as a literal that starts with SELECT or WITH "
+                f"(found {' '.join(dynamic.group(0).split()).upper()})"
+            )
+        ending = _TRANSACTION_END_RE.search(text) if kind == "plsql" else None
+        if ending is not None:
+            raise ReleaseError(
+                f"{step.rel_file} line {line + text.count(chr(10), 0, ending.start())}: 04-verify is read-only; "
+                f"{ending.group(0).upper()} ends the read-only transaction"
+            )
 
 
 def _check_bundle_contents(
@@ -495,6 +735,7 @@ def _check_bundle_contents(
                 f"{step.rel_file} line {line_no}: nested SQLcl script-loading directive ({preview}) "
                 "is not allowed in release bundles"
             )
+        _check_sqlcl_commands(step, sql_text)
         _check_block_terminators(step, masked)
         _check_ddl_statement_terminated(step, masked)
         if forbidden_patterns:

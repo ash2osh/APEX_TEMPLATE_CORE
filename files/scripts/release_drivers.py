@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .db_targets import Target
-from .sqlcl_session import driver_epilogue
+from .sqlcl_session import RESTRICTED_DRIVER_MARKER, driver_epilogue
 from .release_base import BundleStep, _sql_literal
 from .release_source import compute_source_sha256, normalize_source_for_hash
 from .release_manifest import _step_text
@@ -64,6 +64,7 @@ def _target_identity_guard_lines(
     *,
     confirm_target: str | None = None,
     preflight_con_name: str | None = None,
+    check_schema: bool = True,
 ) -> list[str]:
     q_user = _sql_literal(target.expected_user)
     q_schema = _sql_literal(target.schema)
@@ -89,9 +90,11 @@ def _target_identity_guard_lines(
         f"  IF UPPER(USER) <> UPPER({q_user}) THEN",
         f"    RAISE_APPLICATION_ERROR(-20901, 'Target USER mismatch in apply session (expected ' || {q_user} || ', observed ' || USER || ')');",
         "  END IF;",
-        f"  IF UPPER(SYS_CONTEXT('USERENV','CURRENT_SCHEMA')) <> UPPER({q_schema}) THEN",
-        f"    RAISE_APPLICATION_ERROR(-20901, 'Target CURRENT_SCHEMA mismatch in apply session (expected ' || {q_schema} || ', observed ' || SYS_CONTEXT('USERENV','CURRENT_SCHEMA') || ')');",
-        "  END IF;",
+        *([
+            f"  IF UPPER(SYS_CONTEXT('USERENV','CURRENT_SCHEMA')) <> UPPER({q_schema}) THEN",
+            f"    RAISE_APPLICATION_ERROR(-20901, 'Target CURRENT_SCHEMA mismatch in apply session (expected ' || {q_schema} || ', observed ' || SYS_CONTEXT('USERENV','CURRENT_SCHEMA') || ')');",
+            "  END IF;",
+        ] if check_schema else []),
         "END;",
         "/",
     ])
@@ -259,7 +262,13 @@ def _sql_step_lines(
     allow_existing: bool = False,
     patch_sources: Mapping[tuple[str, str], str] | None = None,
     step_texts: Mapping[str, str] | None = None,
+    confirm_target: str | None = None,
+    preflight_con_name: str | None = None,
 ) -> list[str]:
+    # ASHARIF 2026-12-01: repeated after each file, so a file that changed the database or user stops the run.
+    recheck = _target_identity_guard_lines(
+        target, confirm_target=confirm_target, preflight_con_name=preflight_con_name, check_schema=False
+    )
     lines: list[str] = []
     for step in section_steps:
         if step.section == "code" and step.mode == "new" and not allow_existing and step.object_type and step.object_name:
@@ -274,6 +283,9 @@ def _sql_step_lines(
             "WHENEVER SQLERROR EXIT FAILURE ROLLBACK",
             f"PROMPT RELEASE_STEP_START:{step.rel_file}",
             text.rstrip("\n"),
+            # SQLcl joins the next line to a command that ends with '-'; an empty one takes that join.
+            "",
+            *recheck,
         ])
         if step.section == "ddl":
             # ASHARIF 2026-11-25: a finished 01-ddl step is saved before its END marker, so a later
@@ -376,14 +388,14 @@ def _render_apply_driver(
     code_steps = [s for s in schema_steps if s.section == "code"]
     ords_steps = [s for s in schema_steps if s.section == "ords"]
 
-    lines = _apply_session_prelude(target)
+    lines = [RESTRICTED_DRIVER_MARKER, *_apply_session_prelude(target)]
     lines.extend(_target_identity_guard_lines(target, confirm_target=confirm_target, preflight_con_name=preflight_con_name))
     if ddl_steps:
-        lines.extend(_sql_step_lines(target, ddl_steps, allow_existing=allow_existing, patch_sources=patch_sources, step_texts=step_texts))
+        lines.extend(_sql_step_lines(target, ddl_steps, confirm_target=confirm_target, preflight_con_name=preflight_con_name, allow_existing=allow_existing, patch_sources=patch_sources, step_texts=step_texts))
     if code_steps:
-        lines.extend(_sql_step_lines(target, code_steps, allow_existing=allow_existing, patch_sources=patch_sources, step_texts=step_texts))
+        lines.extend(_sql_step_lines(target, code_steps, confirm_target=confirm_target, preflight_con_name=preflight_con_name, allow_existing=allow_existing, patch_sources=patch_sources, step_texts=step_texts))
     if ords_steps:
-        lines.extend(_sql_step_lines(target, ords_steps, allow_existing=allow_existing, patch_sources=patch_sources, step_texts=step_texts))
+        lines.extend(_sql_step_lines(target, ords_steps, confirm_target=confirm_target, preflight_con_name=preflight_con_name, allow_existing=allow_existing, patch_sources=patch_sources, step_texts=step_texts))
     lines.extend(_post_apply_lines(target, code_steps))
     lines.extend([driver_epilogue(True), ""])
     return "\n".join(lines)
@@ -415,9 +427,9 @@ def _render_batch_apply_driver(
     step_texts: Mapping[str, str] | None = None,
 ) -> str:
     """Render 1 SQLcl apply driver for one consecutive schema batch within a phase."""
-    lines = _apply_session_prelude(target)
+    lines = [RESTRICTED_DRIVER_MARKER, *_apply_session_prelude(target)]
     lines.extend(_target_identity_guard_lines(target, confirm_target=confirm_target, preflight_con_name=preflight_con_name))
-    lines.extend(_sql_step_lines(target, batch_steps, allow_existing=allow_existing, patch_sources=patch_sources, step_texts=step_texts))
+    lines.extend(_sql_step_lines(target, batch_steps, confirm_target=confirm_target, preflight_con_name=preflight_con_name, allow_existing=allow_existing, patch_sources=patch_sources, step_texts=step_texts))
     lines.extend(["PROMPT RELEASE_BATCH_APPLIED", driver_epilogue(True), ""])
     return "\n".join(lines)
 
@@ -447,6 +459,7 @@ def _render_verify_driver(
     step_texts: Mapping[str, str] | None = None,
 ) -> str:
     lines = [
+        RESTRICTED_DRIVER_MARKER,
         "SET ECHO OFF",
         "SET FEEDBACK OFF",
         "SET HEADING OFF",
@@ -459,6 +472,8 @@ def _render_verify_driver(
     if target.acts_as_other_schema:
         lines.append(f"ALTER SESSION SET CURRENT_SCHEMA = {target.schema};")
     lines.extend(_target_identity_guard_lines(target, confirm_target=confirm_target, preflight_con_name=preflight_con_name))
+    # ASHARIF 2026-12-01: a COMMIT inside PL/SQL would end the read-only transaction below.
+    lines.append("ALTER SESSION DISABLE COMMIT IN PROCEDURE;")
     lines.append("SET TRANSACTION READ ONLY;")
     for step in verify_steps:
         text = _step_text(step, step_texts).replace("\r\n", "\n").replace("\r", "\n")
@@ -466,6 +481,10 @@ def _render_verify_driver(
             "SET DEFINE OFF",
             f"PROMPT RELEASE_VERIFY_START:{step.rel_file}",
             text.rstrip("\n"),
+            "",
+            *_target_identity_guard_lines(
+                target, confirm_target=confirm_target, preflight_con_name=preflight_con_name, check_schema=False
+            ),
             f"PROMPT RELEASE_VERIFY_END:{step.rel_file}",
         ])
     lines.extend(["PROMPT RELEASE_VERIFY_OK", driver_epilogue(False), ""])

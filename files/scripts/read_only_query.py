@@ -420,16 +420,16 @@ def _collect_sources(tokens: Sequence[_Token]) -> tuple[set[str], set[str]]:
 
 
 def _unqualified_names(tokens: Sequence[_Token]) -> list[str]:
-    """Names Oracle could resolve to a function: identifiers used as values without a qualifier.
+    """Names Oracle could resolve to a function when they stand alone.
 
-    ``SELECT do_work FROM dual`` runs a function. ``alias.do_work`` never does (ORA-00904), so a
-    qualified name, a relation name, a bind name and an allowed builtin call are not candidates.
+    ``SELECT do_work FROM dual`` runs a function, and so can a name in a FROM list or after the FROM of
+    TRIM, so every identifier without a qualifier is looked up, relation names and aliases included. A
+    name before ``(`` is a call and is checked by the function allowlist instead.
     """
-    _, source_offsets = _collect_sources(tokens)
     names: set[str] = set()
     for index, token in enumerate(tokens):
         name = _identifier(token)
-        if name is None or index in source_offsets:
+        if name is None:
             continue
         if index > 0 and tokens[index - 1].raw in {".", ":"}:
             continue
@@ -441,6 +441,36 @@ def _unqualified_names(tokens: Sequence[_Token]) -> list[str]:
         else:
             names.add(token.value)
     return sorted(names)
+
+
+def _dictionary_name(token: _Token) -> str:
+    return token.raw.upper() if token.kind == "word" else token.value
+
+
+def _qualified_names(tokens: Sequence[_Token]) -> tuple[list[tuple[str, str]], list[tuple[str, str, str]]]:
+    """The leading pairs and triples of every dotted name.
+
+    ``pkg.run`` is a column only while an alias ``pkg`` is in scope. Anywhere else Oracle calls the
+    package or schema function of that name, so the dictionary decides, not the position in the query.
+    """
+    pairs: set[tuple[str, str]] = set()
+    triples: set[tuple[str, str, str]] = set()
+    for index, token in enumerate(tokens):
+        if _identifier(token) is None or (index > 0 and tokens[index - 1].raw in {".", ":"}):
+            continue
+        chain = [_dictionary_name(token)]
+        cursor = index + 1
+        while (
+            len(chain) < 3 and cursor + 1 < len(tokens) and tokens[cursor].raw == "."
+            and _identifier(tokens[cursor + 1]) is not None
+        ):
+            chain.append(_dictionary_name(tokens[cursor + 1]))
+            cursor += 2
+        if len(chain) >= 2:
+            pairs.add((chain[0], chain[1]))
+        if len(chain) == 3:
+            triples.add((chain[0], chain[1], chain[2]))
+    return sorted(pairs), sorted(triples)
 
 
 def _validate_tokens(tokens: Sequence[_Token], *, allowed_binds: set[str] | None = None) -> None:
@@ -694,25 +724,97 @@ def _name_filter(column: str, names: Sequence[str]) -> str:
     return "(" + " OR ".join(chunks) + ")"
 
 
-def _function_name_lines(names: Sequence[str], marker: str) -> list[str]:
+def _tuple_filter(columns: str, rows: Sequence[tuple[str, ...]]) -> str:
+    chunks = []
+    for start in range(0, len(rows), _IN_LIST_LIMIT):
+        literals = [
+            "(" + ", ".join(_sql_literal(part) for part in row) + ")" for row in rows[start : start + _IN_LIST_LIMIT]
+        ]
+        # Short lines: SQLcl limits the length of one input line.
+        lines = ",\n".join(", ".join(literals[line : line + 8]) for line in range(0, len(literals), 8))
+        chunks.append(f"({columns}) IN ({lines})")
+    return "(" + " OR ".join(chunks) + ")"
+
+
+def _synonym_chains(start: str) -> str:
+    """Every step of the synonym chains that begin where `start` says, tagged with the first synonym."""
+    return (
+        "(SELECT CONNECT_BY_ROOT owner AS first_owner, CONNECT_BY_ROOT synonym_name AS n, table_owner, table_name, db_link "
+        f"FROM all_synonyms START WITH {start} "
+        "CONNECT BY NOCYCLE PRIOR table_owner = owner AND PRIOR table_name = synonym_name)"
+    )
+
+
+def _function_hits(
+    names: Sequence[str], pairs: Sequence[tuple[str, str]], triples: Sequence[tuple[str, str, str]]
+) -> str:
+    """A query returning each written name that resolves to a function the query could run."""
+    current = "SYS_CONTEXT('USERENV','CURRENT_SCHEMA')"
+    function_at_end = (
+        "c.db_link IS NOT NULL OR EXISTS (SELECT 1 FROM all_objects f "
+        "WHERE f.owner = c.table_owner AND f.object_name = c.table_name AND f.object_type = 'FUNCTION')"
+    )
+    parts: list[str] = []
+    if names:
+        # A function of the current schema, a synonym chain ending at one, or a synonym over a database link.
+        parts.append(
+            f"SELECT o.object_name AS n FROM all_objects o WHERE o.owner = {current} AND o.object_type = 'FUNCTION' AND "
+            + _name_filter("o.object_name", names)
+        )
+        parts.append(
+            "SELECT c.n FROM "
+            + _synonym_chains(f"owner IN ({current}, 'PUBLIC') AND " + _name_filter("synonym_name", names))
+            + f" c WHERE {function_at_end}"
+        )
+    if pairs:
+        firsts = sorted({pair[0] for pair in pairs})
+        # schema.function, and schema.synonym leading to a function
+        parts.append(
+            "SELECT o.owner || '.' || o.object_name AS n FROM all_objects o WHERE o.object_type = 'FUNCTION' AND "
+            + _tuple_filter("o.owner, o.object_name", pairs)
+        )
+        parts.append(
+            "SELECT c.first_owner || '.' || c.n FROM "
+            + _synonym_chains(_tuple_filter("owner, synonym_name", pairs))
+            + f" c WHERE {function_at_end}"
+        )
+        # package.function (or type.method) of the current schema or behind a synonym
+        reachable = (
+            f"(SELECT o.object_name AS n, o.owner AS owner, o.object_name AS name FROM all_objects o WHERE o.owner = {current} "
+            "AND o.object_type IN ('PACKAGE', 'TYPE') AND " + _name_filter("o.object_name", firsts)
+            + "\nUNION ALL SELECT c.n, c.table_owner, c.table_name FROM "
+            + _synonym_chains(f"owner IN ({current}, 'PUBLIC') AND " + _name_filter("synonym_name", firsts))
+            + " c)"
+        )
+        parts.append(
+            f"SELECT r.n || '.' || p.procedure_name FROM {reachable} r JOIN all_procedures p "
+            "ON p.owner = r.owner AND p.object_name = r.name WHERE " + _tuple_filter("r.n, p.procedure_name", pairs)
+        )
+    if triples:
+        # schema.package.function, directly or through a synonym of that schema
+        parts.append(
+            "SELECT p.owner || '.' || p.object_name || '.' || p.procedure_name FROM all_procedures p WHERE "
+            + _tuple_filter("p.owner, p.object_name, p.procedure_name", triples)
+        )
+        parts.append(
+            "SELECT c.first_owner || '.' || c.n || '.' || p.procedure_name FROM "
+            + _synonym_chains(_tuple_filter("owner, synonym_name", sorted({(a, b) for a, b, _ in triples})))
+            + " c JOIN all_procedures p ON p.owner = c.table_owner AND p.object_name = c.table_name WHERE "
+            + _tuple_filter("c.first_owner, c.n, p.procedure_name", triples)
+        )
+    return "\nUNION ".join(parts)
+
+
+def _function_name_lines(tokens: Sequence[_Token], marker: str) -> list[str]:
     """Driver statements that print the names resolving to a function, then fail if there are any.
 
-    Covers functions of the current schema, synonym chains ending at a function, and synonyms over a
-    database link (their target cannot be inspected). No clause starts a line with a SQLcl command word.
+    No clause starts a line with a SQLcl command word.
     """
-    if not names:
+    names = _unqualified_names(tokens)
+    pairs, triples = _qualified_names(tokens)
+    if not names and not pairs:
         return []
-    current = "SYS_CONTEXT('USERENV','CURRENT_SCHEMA')"
-    hits = (
-        f"SELECT o.object_name AS n FROM all_objects o WHERE o.owner = {current} AND o.object_type = 'FUNCTION' AND "
-        + _name_filter("o.object_name", names)
-        + "\nUNION SELECT c.n FROM (SELECT CONNECT_BY_ROOT synonym_name AS n, table_owner, table_name, db_link "
-        + f"FROM all_synonyms START WITH owner IN ({current}, 'PUBLIC') AND "
-        + _name_filter("synonym_name", names)
-        + " CONNECT BY NOCYCLE PRIOR table_owner = owner AND PRIOR table_name = synonym_name) c "
-        + "WHERE c.db_link IS NOT NULL OR EXISTS (SELECT 1 FROM all_objects f "
-        + "WHERE f.owner = c.table_owner AND f.object_name = c.table_name AND f.object_type = 'FUNCTION')"
-    )
+    hits = _function_hits(names, pairs, triples)
     return [
         f"SELECT '{marker}_F:' || n FROM ({hits});",
         f"SELECT CASE WHEN NOT EXISTS ({hits}) THEN 1 ELSE TO_NUMBER('QUERY_NAMES_A_FUNCTION') END FROM DUAL;",
@@ -813,7 +915,7 @@ def build_driver(
         f"PROMPT {marker}_IDENTITY_END",
     ]
     # The prepared text can be longer than the validated input (multi-line literals are expanded).
-    lines.extend(_function_name_lines(_unqualified_names(_scan(prepared_query, limit=None)[0]), marker))
+    lines.extend(_function_name_lines(_scan(prepared_query, limit=None)[0], marker))
     if variable_lines:
         lines.extend(variable_lines)
         lines.append("BEGIN")
@@ -964,8 +1066,8 @@ def run_query(
             })
             if names:
                 raise QueryError(
-                    f"query names a database function: {', '.join(names)}; "
-                    "qualify a column with its relation alias (alias.column)"
+                    f"query names a database function: {', '.join(names)}; qualify a column with its relation alias "
+                    "(alias.column), using an alias that is not the name of a package or schema"
                 ) from None
             raise QueryError("SQLcl did not complete within the limit; the query result is unknown and withheld") from None
         return parse_query_output(result.output, marker, target, max_rows=max_rows)
