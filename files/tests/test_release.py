@@ -2814,7 +2814,11 @@ class ReleaseBundleTests(unittest.TestCase):
         self._make_two_ddl_bundle("commit-rel")
         self.assertEqual(self._stage("commit-rel")[0], 0)
         apply_driver = next(c["driver"] for c in self._read_state()["calls"] if c["driverName"] == "release-apply.sql")
-        self.assertIn("ALTER TABLE ORDERS ADD (NOTES VARCHAR2(50));\nCOMMIT;\nPROMPT RELEASE_STEP_END:01-ddl/001-add-col.sql", apply_driver)
+        # The identity recheck sits between the statement and its COMMIT.
+        first = apply_driver.split("PROMPT RELEASE_STEP_START:01-ddl/001-add-col.sql")[1].split(
+            "PROMPT RELEASE_STEP_START:")[0]
+        self.assertLess(first.index("ALTER TABLE ORDERS ADD (NOTES VARCHAR2(50));"), first.index("Target USER mismatch"))
+        self.assertIn("END;\n/\nCOMMIT;\nPROMPT RELEASE_STEP_END:01-ddl/001-add-col.sql", first)
         self.assertNotIn("COMMIT;\nPROMPT RELEASE_STEP_END:02-code/", apply_driver)
 
     def test_failed_run_records_finished_ddl_and_resume_skips_them(self) -> None:
