@@ -283,6 +283,8 @@ def _sql_step_lines(
             "WHENEVER SQLERROR EXIT FAILURE ROLLBACK",
             f"PROMPT RELEASE_STEP_START:{step.rel_file}",
             text.rstrip("\n"),
+            # SQLcl joins the next line to a command that ends with '-'; an empty one takes that join.
+            "",
             *recheck,
         ])
         if step.section == "ddl":
@@ -479,6 +481,7 @@ def _render_verify_driver(
             "SET DEFINE OFF",
             f"PROMPT RELEASE_VERIFY_START:{step.rel_file}",
             text.rstrip("\n"),
+            "",
             *_target_identity_guard_lines(
                 target, confirm_target=confirm_target, preflight_con_name=preflight_con_name, check_schema=False
             ),

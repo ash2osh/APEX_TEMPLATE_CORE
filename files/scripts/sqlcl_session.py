@@ -589,7 +589,8 @@ def _run_pooled(
     except OSError:
         telemetry["fallbackReason"] = "pooled driver could not be inspected"
         return None
-    if not is_pooled_driver(text):
+    # A pooled SQLcl is started without restriction, so a restricted driver gets its own process.
+    if not is_pooled_driver(text) or is_restricted_driver(driver):
         telemetry["fallbackReason"] = "driver not eligible for pooling"
         return None
     from .sqlcl_pool import PoolUnavailable

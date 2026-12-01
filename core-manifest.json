@@ -276,7 +276,7 @@
     },
     {
       "path": "scripts/release_drivers.py",
-      "sha256": "787400498a0f54a424edbfbdc276c78ea9232b05ed9f2876c48c4093ec5af25b",
+      "sha256": "aad92524dcaae8862952d12e58457f5e308ac28da8bc694bdf8e476288cd3eb5",
       "executable": false
     },
     {
@@ -291,7 +291,7 @@
     },
     {
       "path": "scripts/release_manifest.py",
-      "sha256": "f2fa4dab1a34607a1bdd46f102f9033d24d598718c5bdf1c7ab823b28681c100",
+      "sha256": "a657757187ea5b56d74e4969c2abb007e61a7a61da984e99aff57c9b8e28156c",
       "executable": false
     },
     {
@@ -361,7 +361,7 @@
     },
     {
       "path": "scripts/sqlcl_session.py",
-      "sha256": "e5f1d8d0152c0fd8f7ea75ee8021815cc52f88c2099037d6671894238453be1b",
+      "sha256": "c00f45bac366f2d4f8535f2102b40cac647034684b83318178b73155219dfd37",
       "executable": false
     },
     {
@@ -781,7 +781,7 @@
     },
     {
       "path": "tests/test_release_sqlcl_guard.py",
-      "sha256": "a760ece42dc9efc795f17f8e037801585da7e5339ab2a090524ece8bfcd0dded",
+      "sha256": "4aa7e2aeb40bfbf2a38d4ae292ddce5710b18aea68a4ac42636f1b4b3cdd589b",
       "executable": false
     },
     {

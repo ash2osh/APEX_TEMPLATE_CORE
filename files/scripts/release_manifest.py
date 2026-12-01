@@ -509,9 +509,16 @@ _VERIFY_HEAD_RE = re.compile(r"\(|(?:SELECT|WITH|BEGIN|DECLARE)\b|<<")
 # In the masked text a string that begins like a query reads 'Q' and any other string 'S'.
 _QUERY_STRING_RE = re.compile(r"(?is)(?:q'.|')\s*(?:SELECT|WITH)\b")
 _VERIFY_DYNAMIC_RE = re.compile(
-    r"(?i)\bEXECUTE\s+IMMEDIATE\b(?![\s(]*(?:N\s*)?'Q')|\bDBMS_SQL\s*\.\s*EXECUTE\w*|\bEXEC_DDL_STATEMENT\b"
+    r"(?i)\bEXECUTE\s+IMMEDIATE\b(?![\s(]*(?:N\s*)?'Q')"
+    r"""|\bDBMS_SQL"?\s*\.\s*"?EXECUTE\w*|\bEXEC_DDL_STATEMENT\b"""
 )
-_TRANSACTION_END_RE = re.compile(r"(?i)(?<![\w$#.])(?:COMMIT|ROLLBACK)(?![\w$#])")
+_TRANSACTION_END_RE = re.compile(
+    r'(?i)(?<![\w$#."])(?:COMMIT|ROLLBACK)(?![\w$#"])|\bDBMS_TRANSACTION"?\s*\.\s*"?(?:COMMIT|ROLLBACK)\w*'
+)
+# A quoted name in upper case is the same object as the bare name, so the 04-verify rules have to see it.
+_SAME_AS_BARE_NAME_RE = re.compile(r'"[A-Z][A-Z0-9_$#]*"')
+# What `release run` reads in the SQLcl output to tell how far a session got.
+_RUNNER_MARKER_RE = re.compile(r"RELEASE_(?:STEP|VERIFY)_(?:START|END):|RELEASE_(?:VERIFY_OK|BATCH_APPLIED)(?!\w)")
 
 
 def _skip_comment_or_quoted(rel_file: str, text: str, start: int) -> int | None:
@@ -631,6 +638,8 @@ def _split_sqlcl_script(rel_file: str, sql_text: str) -> list[tuple[str, int, st
                 quoted = text[index:skipped]
                 if quoted.startswith(("'", "q'", "Q'")):
                     stand_in = " 'Q' " if _QUERY_STRING_RE.match(quoted) else " 'S' "
+                elif _SAME_AS_BARE_NAME_RE.fullmatch(quoted):
+                    stand_in = quoted
                 else:
                     stand_in = " "
                 masked.append(stand_in + "\n" * quoted.count("\n"))
@@ -651,12 +660,21 @@ def _check_sqlcl_commands(step: BundleStep, sql_text: str) -> None:
     The target is verified once per session, so a file must not connect elsewhere, run host commands or scripts,
     exit, continue after an error or change how SQLcl splits the script.
     """
-    forced = _CONNECT_OR_SCRIPT_RE.search(sql_text.replace("\r", "\n"))
+    unix_text = sql_text.replace("\r\n", "\n").replace("\r", "\n")
+    forced = _CONNECT_OR_SCRIPT_RE.search(unix_text)
     if forced is not None:
-        line = sql_text.replace("\r\n", "\n").count("\n", 0, forced.start(0)) + 1
+        start = forced.start(0)
+        shown = unix_text[unix_text.rfind("\n", 0, start) + 1:].split("\n", 1)[0].strip()
         raise ReleaseError(
-            f"{step.rel_file} line {line}: '{forced.group(0).strip(' ;*/')[:40]}' is not allowed in a release bundle "
-            "(SQLcl CONNECT and SCRIPT)"
+            f"{step.rel_file} line {unix_text.count(chr(10), 0, start) + 1}: '{shown[:60]}' is not allowed in a "
+            "release bundle (SQLcl CONNECT and SCRIPT; a line that starts this way is refused even inside a string "
+            "or comment, so reword it)"
+        )
+    marker = _RUNNER_MARKER_RE.search(unix_text)
+    if marker is not None:
+        raise ReleaseError(
+            f"{step.rel_file} line {unix_text.count(chr(10), 0, marker.start()) + 1}: '{marker.group(0)}' is a "
+            "progress marker of the release runner and may not appear in a release file"
         )
     for kind, line, head, text in _split_sqlcl_script(step.rel_file, sql_text):
         if kind == "command":

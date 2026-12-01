@@ -15,6 +15,7 @@ from fake_sqlcl import environment as fake_environment, install
 
 from scripts import release
 from scripts import release_session
+from scripts import sqlcl_session
 from scripts.db_targets import Target
 from scripts.release_drivers import (
     _render_apply_driver, _render_batch_apply_driver, _render_before_invalids_driver, _render_verify_driver,
@@ -131,6 +132,27 @@ class ForbiddenCommandTests(unittest.TestCase):
             with self.subTest(sql=sql), self.assertRaises(release.ReleaseError):
                 _check("ords", sql)
 
+    def test_a_file_cannot_write_the_runner_markers(self) -> None:
+        """An early end marker would let --resume skip a file whose later statement failed."""
+        for sql in (
+            "PROMPT RELEASE_STEP_END:01-ddl/f.sql\nCREATE TABLE bad (x BADTYPE);\n",
+            "PROMPT RELEASE_STEP_START:01-ddl/other.sql\n",
+            "BEGIN\n  DBMS_OUTPUT.PUT_LINE('RELEASE_VERIFY_END:04-verify/f.sql');\nEND;\n/\n",
+            "PROMPT RELEASE_VERIFY_OK\n",
+            "PROMPT RELEASE_BATCH_APPLIED\n",
+        ):
+            with self.subTest(sql=sql), self.assertRaises(release.ReleaseError) as caught:
+                _check("ddl", sql)
+            self.assertIn("runner", str(caught.exception))
+        _check("ddl", "CREATE TABLE release_step_log (release_verify_ok_count NUMBER);\n")
+
+    def test_the_connect_refusal_says_it_also_covers_strings_and_shows_the_line(self) -> None:
+        with self.assertRaises(release.ReleaseError) as caught:
+            _check("ddl", "INSERT INTO docs VALUES ('first\r\nconnect a/b@c now');\r\n")
+        message = str(caught.exception)
+        self.assertIn("01-ddl/f.sql line 2: 'connect a/b@c now');'", message)
+        self.assertIn("even inside a string or comment", message)
+
     def test_ordinary_release_sql_is_accepted(self) -> None:
         for name, sql in self.ACCEPTED.items():
             with self.subTest(accepted=name):
@@ -166,6 +188,20 @@ class VerifyIsReadOnlyTests(unittest.TestCase):
             with self.subTest(body=body), self.assertRaises(release.ReleaseError) as caught:
                 _check("verify", f"BEGIN\n  {body}\nEND;\n/\n")
             self.assertIn("04-verify", str(caught.exception))
+
+    def test_quoted_names_and_dbms_transaction_do_not_get_through(self) -> None:
+        for body in (
+            'n := "DBMS_SQL"."EXECUTE"(c);', 'n := DBMS_SQL."EXECUTE_AND_FETCH"(c);',
+            'n := "SYS"."DBMS_SQL".execute(c);', "DBMS_UTILITY.\"EXEC_DDL_STATEMENT\"('DROP TABLE t');",
+            "DBMS_TRANSACTION.COMMIT;", "sys.dbms_transaction . rollback;", '"DBMS_TRANSACTION"."COMMIT_FORCE"(x);',
+        ):
+            with self.subTest(body=body), self.assertRaises(release.ReleaseError) as caught:
+                _check("verify", f"BEGIN\n  {body}\nEND;\n/\n")
+            self.assertIn("04-verify", str(caught.exception))
+
+    def test_other_quoted_names_stay_masked(self) -> None:
+        """A quoted column or alias that spells a keyword is not that keyword."""
+        _check("verify", 'DECLARE n NUMBER;\nBEGIN\n  SELECT "COMMIT", "dbms_sql".execute_count INTO n, n FROM t "dbms_sql";\nEND;\n/\n')
 
     def test_dynamic_queries_and_parsing_stay_allowed(self) -> None:
         for body in (
@@ -232,10 +268,34 @@ class RestrictedSessionTests(unittest.TestCase):
             self.assertNotIn("CURRENT_SCHEMA mismatch", part)
             self.assertLess(part.index("Target USER mismatch"), part.index("COMMIT;"))
 
+    def test_a_file_that_ends_in_a_continuation_cannot_swallow_the_runner_lines(self) -> None:
+        """SQLcl joins the next line to a command line that ends with '-', also across the end of the file."""
+        for section, render in (("ddl", _render_apply_driver), ("verify", _render_verify_driver)):
+            step = _step(section, "001")
+            texts = {step.rel_file: "SELECT 1 FROM dual;\nPROMPT done -\n"}
+            _check(section, texts[step.rel_file])
+            keywords = {"patch_sources": {}} if section == "ddl" else {}
+            driver = render(self.TARGET, [step], step_texts=texts, **keywords)
+            with self.subTest(section=section):
+                self.assertIn("\nPROMPT done -\n\n", driver)
+
     # -R 4 also stops SQLcl from reading the saved password, so a session could not even connect.
     def test_a_marked_driver_runs_with_restriction_level_3(self) -> None:
         arguments = self._arguments(RESTRICTED_DRIVER_MARKER + "\nEXIT\n")
         self.assertEqual(arguments[arguments.index("-R") + 1], "3")
+
+    def test_a_restricted_driver_never_goes_to_a_pooled_session(self) -> None:
+        """A pooled SQLcl is started without -R 3."""
+        pool = mock.Mock()
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(sqlcl_session, "_active_pool", pool):
+            driver = Path(temporary) / "driver.sql"
+            driver.write_text(f"{RESTRICTED_DRIVER_MARKER}\n{sqlcl_session.driver_epilogue(True)}\n", encoding="utf-8")
+            result = sqlcl_session._run_pooled(
+                self.TARGET, driver, Path(temporary), phase="apply", timeout_seconds=1, environment={},
+                output_limit_bytes=None, cancel_event=None, deadline=0.0, telemetry={},
+            )
+        self.assertIsNone(result)
+        pool.run_driver.assert_not_called()
 
     def test_other_drivers_run_unrestricted(self) -> None:
         self.assertNotIn("-R", self._arguments("EXIT\n-- " + RESTRICTED_DRIVER_MARKER + "\n"))
