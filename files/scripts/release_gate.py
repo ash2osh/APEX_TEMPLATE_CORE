@@ -40,6 +40,14 @@ def _load_env_partial(bundle_dir: Path, slug: str, env: str) -> dict[str, Any] |
         raise ReleaseError(str(exc)) from exc
 
 
+def _bundle_execution_plan(steps: Sequence[BundleStep], schemas: Sequence[str]) -> list[dict[str, str]]:
+    # ASHARIF 2026-12-03: apply preserves section order; verify runs grouped by schema.
+    active = [step for step in steps if step.superseded_by is None]
+    ordered = [step for step in active if step.section != "verify"]
+    ordered.extend(step for schema in schemas for step in active if step.section == "verify" and step.schema == schema)
+    return [{"file": step.rel_file, "schema": step.schema, "section": step.section} for step in ordered]
+
+
 def _bundle_fingerprints(
     repo_root: Path,
     steps: Sequence[BundleStep],

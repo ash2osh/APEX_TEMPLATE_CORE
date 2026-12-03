@@ -74,8 +74,7 @@ def app_source_sha256(repo_root: Path, app_id: int, app_dir: Path | None = None)
     return digest.hexdigest()
 
 
-# ASHARIF 2026-11-26: state and partial records name the database they were written on, per schema.
-# A record with no name (older files) is never refused.
+# Status displays database names. Reuse of completed work also checks the container.
 def recorded_databases(identities: Mapping[str, Any] | None) -> dict[str, str]:
     """{schema: DB_UNIQUE_NAME} from a record's identities map; entries without a name are left out."""
     out: dict[str, str] = {}
@@ -86,13 +85,55 @@ def recorded_databases(identities: Mapping[str, Any] | None) -> dict[str, str]:
     return out
 
 
-def database_conflicts(recorded: Mapping[str, str], live: Mapping[str, str]) -> list[tuple[str, str, str]]:
-    """(schema, recorded, live) for every schema whose recorded database differs from the live one."""
+def state_identities(identities: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, str]]:
+    return {
+        schema: {"dbUniqueName": ident.get("db_unique_name", ""), "conName": ident.get("con_name", "")}
+        for schema, ident in identities.items()
+    }
+
+
+def legacy_identity_schemas(recorded: Mapping[str, Any] | None, live: Mapping[str, Any]) -> list[str]:
+    """Schemas whose recorded identity has no CON_NAME (written before 2026-12-03)."""
+    old = recorded if isinstance(recorded, Mapping) else {}
+    out = []
+    for schema in live:
+        entry = old.get(schema)
+        container = entry.get("conName") if isinstance(entry, Mapping) else None
+        if not (isinstance(container, str) and container.strip()):
+            out.append(schema)
+    return out
+
+
+def database_conflicts(
+    recorded: Mapping[str, Any] | None, live: Mapping[str, Any], *, legacy_ok: bool = False,
+) -> list[tuple[str, str, str]]:
+    """(schema, recorded, live) when either database or container is missing or differs.
+
+    legacy_ok (state records only): a recorded entry without CON_NAME is compared on DB_UNIQUE_NAME alone,
+    and one with no name at all is accepted, as before 2026-12-03. The next successful run rewrites it.
+    """
+    def identity(entry: Any) -> tuple[str, str]:
+        if not isinstance(entry, Mapping):
+            return "", ""
+        name, container = entry.get("dbUniqueName"), entry.get("conName")
+        return name.strip() if isinstance(name, str) else "", container.strip() if isinstance(container, str) else ""
+
+    def label(name: str, container: str) -> str:
+        return f"{name or 'missing DB_UNIQUE_NAME'} ({'CON_NAME=' + container if container else 'missing CON_NAME'})"
+
+    # ASHARIF 2026-12-03: DB_UNIQUE_NAME is shared by PDBs; legacy incomplete records fail closed.
+    old = recorded if isinstance(recorded, Mapping) else {}
     out: list[tuple[str, str, str]] = []
-    for schema, name in recorded.items():
-        now = live.get(schema, "")
-        if now and name.casefold() != now.casefold():
-            out.append((schema, name, now))
+    for schema, entry in live.items():
+        previous = identity(old.get(schema))
+        current = identity(entry)
+        if legacy_ok and not previous[1]:
+            # ASHARIF 2026-12-03: heal older state records on the next run instead of forcing --full.
+            if previous[0] and current[0] and previous[0].casefold() != current[0].casefold():
+                out.append((schema, label(*previous), label(*current)))
+            continue
+        if not all((*previous, *current)) or tuple(v.casefold() for v in previous) != tuple(v.casefold() for v in current):
+            out.append((schema, label(*previous), label(*current)))
     return out
 
 
@@ -166,6 +207,19 @@ def select_steps(
     return to_apply, skipped
 
 
+def recorded_execution_plan(
+    state: Mapping[str, Any] | None, superseded: Iterable[str] = (),
+) -> list[dict[str, str]] | None:
+    plan = (state or {}).get("executionPlan")
+    if not isinstance(plan, list) or any(
+        not isinstance(step, dict) or not all(isinstance(step.get(key), str) for key in ("file", "schema", "section"))
+        for step in plan
+    ):
+        return None
+    skip = set(superseded)
+    return [step for step in plan if step["file"] not in skip]
+
+
 # ASHARIF 2026-11-30: a superseded step is never applied, so it is neither a mismatch nor a drift candidate.
 def staging_mismatches(
     current: Mapping[str, str],
@@ -173,8 +227,9 @@ def staging_mismatches(
     staging_state: Mapping[str, Any] | None,
     *,
     superseded: Iterable[str] = (),
+    execution_plan: list[dict[str, str]] | None = None,
 ) -> list[str]:
-    """Bundle files and apps whose current fingerprint differs from what staging received."""
+    """Bundle files, app fingerprints or execution plan that differ from what staging received."""
     skip = set(superseded)
     out = [rel for rel, sha in current.items() if rel not in skip and _recorded_sha(staging_state, rel) != sha]
     apps = (staging_state or {}).get("apps") or {}
@@ -182,6 +237,10 @@ def staging_mismatches(
         entry = apps.get(str(app_id))
         if not isinstance(entry, dict) or entry.get("sourceSha256") != sha:
             out.append(f"app {app_id}")
+    if execution_plan is not None:
+        recorded = recorded_execution_plan(staging_state, skip)
+        if recorded != execution_plan:
+            out.append("missing execution plan" if recorded is None else "execution plan changed")
     return out
 
 
@@ -192,12 +251,16 @@ def effective_status(
     staging_state: Mapping[str, Any] | None,
     *,
     superseded: Iterable[str] = (),
+    execution_plan: list[dict[str, str]] | None = None,
 ) -> tuple[str, list[str]]:
     """Status as the files show it: draft, staged, stale (staged but changed since) or deployed."""
     status = manifest.get("status")
     if status == "deployed":
         return "deployed", []
-    mismatches = staging_mismatches(current, app_shas, staging_state, superseded=superseded)
+    mismatches = staging_mismatches(
+        current, app_shas, staging_state, superseded=superseded,
+        execution_plan=execution_plan if status == "staged" else None,
+    )
     if status == "staged":
         return ("stale", mismatches) if mismatches else ("staged", [])
     return "draft", mismatches
@@ -216,6 +279,7 @@ def merge_state(
     at: str,
     commit: str,
     superseded: Iterable[str] = (),
+    execution_plan: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """New state after a successful run: applied files updated, skipped ones kept, removed ones dropped.
 
@@ -244,6 +308,7 @@ def merge_state(
         "slug": slug,
         "env": env,
         "lastRun": dict(run),
+        **({"executionPlan": execution_plan} if execution_plan is not None else {}),
         "steps": steps,
         "apps": apps,
     }
@@ -328,16 +393,19 @@ def build_partial(
     commit: str,
     error: str,
     identities: Mapping[str, Mapping[str, Any]] | None = None,
+    before_invalids: Mapping[str, set[tuple[str, str]]] | None = None,
+    execution_plan: list[dict[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Partial record after a failed run: earlier finished steps that still match, plus this run's finished steps.
 
-    Earlier steps are carried over only when the earlier record names the same databases: a step finished
-    on another database must not be skipped by --resume here.
+    Earlier steps are carried over only when the earlier record names the same database and PDB per schema.
     """
-    live = recorded_databases({schema: {"dbUniqueName": ident.get("db_unique_name", "")} for schema, ident in (identities or {}).items()})
-    old = (previous or {}).get("steps") or {}
-    if database_conflicts(recorded_databases((previous or {}).get("identities")), live):
-        old = {}
+    live = state_identities(identities or {})
+    previous_targets = (previous or {}).get("identities")
+    old = {}
+    if live and isinstance(previous_targets, Mapping) and live.keys() == previous_targets.keys():
+        if not database_conflicts(previous_targets, live):
+            old = (previous or {}).get("steps") or {}
     steps: dict[str, Any] = {}
     for rel_file, entry in old.items():
         if isinstance(entry, dict) and current.get(rel_file) == entry.get("sha256"):
@@ -353,9 +421,28 @@ def build_partial(
         "at": at,
         "commit": commit,
         "error": error[:500],
-        "identities": {schema: {"dbUniqueName": name} for schema, name in live.items()},
+        "identities": live,
+        "beforeInvalids": {schema: sorted(objects) for schema, objects in (before_invalids or {}).items()},
+        **({"executionPlan": execution_plan} if execution_plan is not None else {}),
         "steps": steps,
     }
+
+
+def partial_invalid_baseline(partial: Mapping[str, Any], schemas: Iterable[str]) -> dict[str, set[tuple[str, str]]]:
+    raw = partial.get("beforeInvalids")
+    result = {}
+    for schema in schemas:
+        rows = raw.get(schema) if isinstance(raw, dict) else None
+        if not isinstance(rows, list) or any(
+            not isinstance(row, list) or len(row) != 2 or not all(isinstance(item, str) and item for item in row)
+            for row in rows
+        ):
+            raise StateError(
+                f"--resume: original invalid-object baseline missing or invalid for {schema}; "
+                "rerun with --full or move the partial record aside"
+            )
+        result[schema] = {(obj_type, name) for obj_type, name in rows}
+    return result
 
 
 def write_partial(bundle_dir: Path, env: str, partial: Mapping[str, Any]) -> Path:

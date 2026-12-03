@@ -311,14 +311,17 @@ def setup(root: Path, selection: str, *, primary: str | None = None, catalog: di
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if target.exists():
                     raise SkillsError(f"unmanaged skill appeared during setup: {relative}")
-                (staged / relative).rename(target)
+                # ASHARIF 2026-12-03: rollback must see a rename completed just before an interrupt.
                 installed.append(relative)
+                (staged / relative).rename(target)
             for name in (CONFIG, LOCK):
                 os.replace(stage / name, safe(root, name))
         except BaseException:
             try:
                 for relative in reversed(installed):
-                    remove_tree(safe(root, relative))
+                    target = safe(root, relative)
+                    if target.exists() and not (staged / relative).exists():
+                        remove_tree(target)
                 for relative in reversed(moved):
                     backup = stage / "backup" / relative
                     if backup.exists():

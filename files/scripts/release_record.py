@@ -17,7 +17,9 @@ from pathlib import Path
 from typing import Any
 
 from .db_targets import Target
-from .release_state import merge_state, staging_mismatches, write_state
+from .release_state import (
+    database_conflicts, merge_state, recorded_execution_plan, staging_mismatches, state_identities, write_state,
+)
 from .sqlcl_session import SqlclError, SqlclTimeout, bash_command
 from .release_base import (
     BundleStep, PreflightResult, ReleaseError, _read_json_object, _safe_bundle_dir, _utc_now, _write_json_lf,
@@ -208,8 +210,24 @@ def _record_run_state(
     }
     if env == "prod" and pre.staging_proof != "matched staging":
         run_info["stagingProof"] = pre.staging_proof
+    previous = pre.env_state
+    if previous is not None and database_conflicts(
+        (previous.get("lastRun") or {}).get("identities"), state_identities(identities), legacy_ok=True,
+    ):
+        previous = None
+    superseded = [step.rel_file for step in pre.superseded]
+    plan = pre.execution_plan
+    ddl_order = [step["file"] for step in plan if step["section"] == "ddl"]
+    resumed_in_order = not pre.resumed or (
+        recorded_execution_plan(pre.partial, superseded) == plan and pre.resumed == ddl_order[:len(pre.resumed)]
+    )
+    # ASHARIF 2026-12-03: a delta may retain proof, but cannot certify an order it skipped.
+    completed = set(pre.to_apply) | set(pre.resumed)
+    completed_plan = (completed == pre.current_shas.keys() and resumed_in_order) or (
+        recorded_execution_plan(previous, superseded) == plan
+    )
     new_state = merge_state(
-        pre.env_state,
+        previous,
         slug=slug,
         env=env,
         current=pre.current_shas,
@@ -219,7 +237,8 @@ def _record_run_state(
         run=run_info,
         at=at,
         commit=release_commit,
-        superseded=[s.rel_file for s in pre.superseded],
+        superseded=superseded,
+        execution_plan=plan if completed_plan else None,
     )
     write_state(bundle_dir, env, new_state)
     if env == "staging" and not staging_mismatches(pre.current_shas, pre.app_shas, new_state):

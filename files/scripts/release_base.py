@@ -128,6 +128,9 @@ class PreflightResult:
     skipped: list[str] = field(default_factory=list)
     drifted: list[str] = field(default_factory=list)
     current_shas: dict[str, str] = field(default_factory=dict)
+    bundle_steps: list[BundleStep] = field(default_factory=list)
+    execution_plan: list[dict[str, str]] = field(default_factory=list)
+    resume_baseline: dict[str, set[tuple[str, str]]] = field(default_factory=dict)
     app_shas: dict[int, str] = field(default_factory=dict)
     apps_to_deploy: list[int] = field(default_factory=list)
     env_state: dict[str, Any] | None = None

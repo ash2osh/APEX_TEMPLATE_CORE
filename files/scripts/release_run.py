@@ -15,7 +15,7 @@ from itertools import groupby
 from pathlib import Path
 from typing import Any
 
-from .release_state import build_partial, clear_partial, write_partial
+from .release_state import build_partial, clear_partial, recorded_execution_plan, write_partial
 from .release_base import (
     BundleStep, INTERRUPTED_MESSAGE, PreflightResult, ReleaseError, ReleaseUsageError, _acquire_release_lock,
     _parse_bundle_slug, _read_json_object, _safe_bundle_dir, _unique_run_id, _utc_now, _write_json_lf,
@@ -160,7 +160,7 @@ def _phase_preflight(ctx: RunContext) -> None:
         ctx.dev_skipped_apps = list(ctx.pre.apps)
     if ctx.env == "prod" and ctx.no_staging_proof and ctx.staging_proof != "matched staging":
         ctx.staging_proof = "skipped (--no-staging-proof)"
-    ctx.before_invalids = {schema: set() for schema in ctx.schemas}
+    ctx.before_invalids = dict(ctx.pre.resume_baseline)
     ctx.after_invalids = {schema: set() for schema in ctx.schemas}
     ctx.new_invalids = {schema: [] for schema in ctx.schemas}
     if ctx.failures:
@@ -335,10 +335,10 @@ def _check_post_apply(ctx: RunContext, schema: str, post_payload: Mapping[str, A
         )
 
 
-def _apply_one_schema(ctx: RunContext, schema: str) -> None:
-    """One schema: a read-only baseline session, then one apply session."""
-    schema_apply_steps = [s for s in ctx.steps if s.schema == schema and s.section in {"ddl", "code", "ords"}]
-    schema_code_steps = [s for s in schema_apply_steps if s.section == "code"]
+def _capture_before_invalids(ctx: RunContext, schema: str) -> None:
+    # ASHARIF 2026-12-03: resume compares against the observation made before the first write.
+    if schema in ctx.before_invalids:
+        return
     # Read the invalid-object baseline in its own read-only session before any DDL runs (see _render_apply_driver).
     before_sql = _render_before_invalids_driver(
         ctx.targets[schema],
@@ -364,6 +364,13 @@ def _apply_one_schema(ctx: RunContext, schema: str) -> None:
         confirm_target=ctx.confirm_target,
     )
     ctx.before_invalids[schema] = _invalid_set(before_payload.get("invalids") or [])
+
+
+def _apply_one_schema(ctx: RunContext, schema: str) -> None:
+    """One schema: a read-only baseline session, then one apply session."""
+    schema_apply_steps = [s for s in ctx.steps if s.schema == schema and s.section in {"ddl", "code", "ords"}]
+    schema_code_steps = [s for s in schema_apply_steps if s.section == "code"]
+    _capture_before_invalids(ctx, schema)
     driver_sql = _render_apply_driver(
         ctx.targets[schema],
         schema_apply_steps,
@@ -399,33 +406,9 @@ def _apply_one_schema(ctx: RunContext, schema: str) -> None:
 
 
 def _apply_schema_batches(ctx: RunContext, apply_schemas: list[str]) -> None:
-    """Several schemas: baselines first, then consecutive same-schema batches by phase."""
-    # 4a. Capture before invalid-object baselines for all touched schemas before any DDL runs.
+    """Capture baselines, apply consecutive same-schema batches, then check each touched schema."""
     for schema in apply_schemas:
-        driver_sql = _render_before_invalids_driver(
-            ctx.targets[schema],
-            confirm_target=ctx.confirm_target,
-            preflight_con_name=ctx.identities[schema].get("con_name"),
-        )
-        output = _run_driver(
-            ctx.runner,
-            ctx.targets[schema],
-            ctx.tmp_path / f"before-invalids-{schema}",
-            "release-before-invalids.sql",
-            driver_sql,
-            phase="preconditions",
-            environ=ctx.values,
-        )
-        before_payload = _extract_framed_json(output, "BEFORE_INVALID")
-        before_identity = _verify_live_identity(before_payload.get("identity") or {}, ctx.targets[schema])
-        _assert_matching_session_identity(
-            before_identity,
-            ctx.identities[schema],
-            schema=schema,
-            phase="preconditions",
-            confirm_target=ctx.confirm_target,
-        )
-        ctx.before_invalids[schema] = _invalid_set(before_payload.get("invalids") or [])
+        _capture_before_invalids(ctx, schema)
 
     # 4b. Execute strictly by phase (ddl -> code -> ords), grouping consecutive same-schema steps.
     batch_num = 0
@@ -471,8 +454,9 @@ def _apply_schema_batches(ctx: RunContext, apply_schemas: list[str]) -> None:
                     )
 
     # 4c. After all apply phases finish, check ALL_ERRORS and invalid-object delta per schema.
+    check_steps = [s for s in ctx.pre.bundle_steps if s.superseded_by is None] if ctx.resume else ctx.steps
     for schema in apply_schemas:
-        schema_code_steps = [s for s in ctx.steps if s.schema == schema and s.section == "code"]
+        schema_code_steps = [s for s in check_steps if s.schema == schema and s.section == "code"]
         driver_sql = _render_post_apply_driver(
             ctx.targets[schema],
             schema_code_steps,
@@ -501,14 +485,12 @@ def _phase_apply(ctx: RunContext) -> None:
     ctx.apply_started = True
     t2 = time.monotonic()
     try:
-        apply_schemas = [
-            schema for schema in ctx.schemas
-            if any(s.schema == schema and s.section in {"ddl", "code", "ords"} for s in ctx.steps)
-        ]
-        if len(apply_schemas) == 1:
-            _apply_one_schema(ctx, apply_schemas[0])
-        elif len(apply_schemas) > 1:
-            _apply_schema_batches(ctx, apply_schemas)
+        touched = {step.schema for step in ctx.pre.bundle_steps}
+        check_schemas = [schema for schema in ctx.schemas if schema in touched]
+        if len(check_schemas) == 1 and not ctx.resume and any(s.section != "verify" for s in ctx.steps):
+            _apply_one_schema(ctx, check_schemas[0])
+        elif check_schemas:
+            _apply_schema_batches(ctx, check_schemas)
         ctx.completed_phases.append("apply")
     finally:
         ctx.timings["apply"] = round(time.monotonic() - t2, 3)
@@ -648,16 +630,24 @@ def _write_partial_record(ctx: RunContext, error: str) -> None:
     if ctx.apply_started and ctx.pre is not None and ctx.env in ("dev", "staging"):
         ddl_files = {s.rel_file for s in ctx.pre.steps if s.section == "ddl"}
         finished_ddl = [rel for rel in ctx.pre.current_shas if rel in ctx.finished_steps and rel in ddl_files]
+        plan = ctx.pre.execution_plan
+        if ctx.resumed_files and (
+            recorded_execution_plan(ctx.pre.partial) != plan
+            or ctx.resumed_files != ctx.pre.ddl_files[:len(ctx.resumed_files)]
+        ):
+            plan = None
         partial = build_partial(
             slug=ctx.slug,
             env=ctx.env,
             current=ctx.pre.current_shas,
             finished=[*ctx.resumed_files, *finished_ddl],
-            previous=ctx.pre.partial,
+            previous=None,  # Only steps selected by this run's validated resume can carry forward.
             at=_utc_now(),
             commit=ctx.release_commit,
             error=_short_error(error),
             identities=ctx.identities,
+            before_invalids=ctx.before_invalids,
+            execution_plan=plan,
         )
         if partial["steps"]:
             try:

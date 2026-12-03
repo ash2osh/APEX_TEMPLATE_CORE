@@ -204,6 +204,22 @@ class WorkflowSkillsTests(unittest.TestCase):
         self.assertEqual(workflow_skills.status(self.root)["issues"], [])
         self.assertFalse((self.root / ".claude/skills/tdd").exists())
 
+    def test_interrupt_after_new_skill_rename_removes_it_and_allows_retry(self):
+        target = (self.root / ".agents/skills/brainstorming").resolve()
+        rename = Path.rename
+
+        def interrupt_after_rename(path, destination):
+            result = rename(path, destination)
+            if result.resolve() == target:
+                raise KeyboardInterrupt
+            return result
+
+        with patch.object(Path, "rename", interrupt_after_rename), self.assertRaises(KeyboardInterrupt):
+            self.setup("superpowers")
+        self.assertFalse(target.exists())
+        self.assertEqual(workflow_skills.status(self.root)["selection"], "none")
+        self.assertEqual(self.setup("superpowers")["selection"], "superpowers")
+
     def test_interrupt_after_skill_rename_restores_the_backup(self):
         self.setup("superpowers")
         original = (self.root / ".agents/skills/brainstorming/SKILL.md").read_bytes()

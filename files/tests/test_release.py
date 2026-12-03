@@ -2880,6 +2880,36 @@ class ReleaseBundleTests(unittest.TestCase):
 
         return mock.patch.object(release_session, "_run_driver", stop)
 
+    def test_resume_checks_original_invalids_even_without_remaining_sql(self) -> None:
+        for remaining in (False, True):
+            with self.subTest(remaining=remaining):
+                slug = f"resume-invalid-{int(remaining)}"
+                bundle = self._make_two_ddl_bundle(slug)
+                path = bundle / "release.json"
+                manifest = json.loads(path.read_text(encoding="utf-8"))
+                manifest.update(code=[], verify=[])
+                if remaining:
+                    self._fail_at("01-ddl/002-add-note.sql")
+                path.write_text(json.dumps(manifest), encoding="utf-8")
+                invalids = [{"objectType": "VIEW", "objectName": "ORDERS_VIEW"}]
+                state = self._read_state()
+                state["envs"]["staging"]["beforeInvalids"] = []
+                state["envs"]["staging"]["afterInvalids"] = invalids
+                self._write_state(state)
+                self.assertEqual(self._stage(slug)[0], 1)
+                self._fail_at(None)
+                state = self._read_state()
+                state["envs"]["staging"]["beforeInvalids"] = invalids
+                self._write_state(state)
+                code, _, err = self._stage(slug, "--resume")
+                self.assertEqual(code, 1, err)
+                self.assertIn("ORDERS_VIEW", err)
+                self.assertFalse((bundle / "state/staging.json").exists())
+                self.assertFalse(any(call["driverName"] == "release-before-invalids.sql"
+                                     for call in self._read_state()["calls"]))
+                partial = json.loads((bundle / "state/staging.partial.json").read_text(encoding="utf-8"))
+                self.assertEqual(partial["beforeInvalids"]["APP_CODE"], [])
+
     def test_interrupt_after_ddl_writes_the_resume_record(self) -> None:
         bundle = self._make_two_ddl_bundle("ctrlc-rel")
         with self._interrupt_driver("release-verify.sql"):
@@ -2960,6 +2990,45 @@ class ReleaseBundleTests(unittest.TestCase):
     def _run_staging(self, slug: str, db: str, *extra: str) -> tuple[int, str, str]:
         return self._run_cli(["run", slug, "--env", "staging", "--confirm-target", db, *extra])
 
+    def test_completed_steps_are_bound_to_the_pdb(self) -> None:
+        for partial in (False, True):
+            with self.subTest(partial=partial):
+                slug = f"pdb-record-{int(partial)}"
+                bundle = self._make_two_ddl_bundle(slug)
+                state = self._read_state()
+                state["envs"]["staging"]["identity"]["con_name"] = "STAGEPDB"
+                self._write_state(state)
+                if partial:
+                    self._fail_at("01-ddl/002-add-note.sql")
+                self.assertEqual(self._stage(slug)[0], int(partial))
+                self._fail_at(None)
+                state = self._read_state()
+                state["envs"]["staging"]["identity"]["con_name"] = "OTHER_PDB"
+                self._write_state(state)
+                flags = ["--resume"] if partial else []
+                code, _, err = self._stage(slug, *flags)
+                self.assertEqual(code, 1, err)
+                self.assertIn("OTHER_PDB", err)
+                self.assertIn("--full", err)
+                filename = "staging.partial.json" if partial else "staging.json"
+                path = bundle / "state" / filename
+                receipt = json.loads(path.read_text(encoding="utf-8"))
+                holder = receipt if partial else receipt["lastRun"]
+                holder["identities"]["APP_CODE"].pop("conName", None)
+                path.write_text(json.dumps(receipt), encoding="utf-8")
+                code, out, err = self._stage(slug, *flags)
+                if partial:
+                    # --resume never trusts a partial record without a container name.
+                    self.assertEqual(code, 1, err)
+                    self.assertIn("missing CON_NAME", err)
+                    self.assertIn("--full", err)
+                else:
+                    # An older state record heals: matched on DB_UNIQUE_NAME, then rewritten with CON_NAME.
+                    self.assertEqual(code, 0, err)
+                    self.assertIn("has no CON_NAME for APP_CODE (older record)", out + err)
+                    healed = json.loads(path.read_text(encoding="utf-8"))["lastRun"]["identities"]["APP_CODE"]
+                    self.assertEqual(healed["conName"], "OTHER_PDB")
+
     def test_state_from_another_database_is_refused_unless_full(self) -> None:
         bundle = self._make_state_bundle("db-rel")
         self.assertEqual(self._stage("db-rel")[0], 0)
@@ -2968,8 +3037,8 @@ class ReleaseBundleTests(unittest.TestCase):
         self._set_staging_db("STAGEDB2_UNQ")
         code, out, err = self._run_cli(["check", "db-rel", "--env", "staging"])
         self.assertEqual(code, 1)
-        expected = ("releases/db-rel/state/staging.json was recorded on database STAGEDB_UNQ (schema APP_CODE); "
-                    "this target is STAGEDB2_UNQ")
+        expected = ("releases/db-rel/state/staging.json was recorded on database STAGEDB_UNQ (CON_NAME=STAGEPDB) "
+                    "(schema APP_CODE); this target is STAGEDB2_UNQ (CON_NAME=STAGEPDB)")
         self.assertIn(expected, out + err)
         code, _, err = self._run_staging("db-rel", "STAGEDB2_UNQ")
         self.assertEqual(code, 1)
@@ -2983,11 +3052,13 @@ class ReleaseBundleTests(unittest.TestCase):
         code, out, _ = self._run_cli(["status", "db-rel"])
         self.assertEqual(code, 0)
         self.assertIn("databases: dev -, staging STAGEDB2_UNQ, prod -", out)
-        # A record written without a database name keeps working unchanged
+        # A record written without a database name keeps working and is rewritten with the identity.
         st["lastRun"]["identities"] = {}
         (bundle / "state" / "staging.json").write_text(json.dumps(st), encoding="utf-8", newline="\n")
         code, _, err = self._run_staging("db-rel", "STAGEDB2_UNQ")
         self.assertEqual(code, 0, err)
+        st = json.loads((bundle / "state" / "staging.json").read_text(encoding="utf-8"))
+        self.assertEqual(st["lastRun"]["identities"]["APP_CODE"]["conName"], "STAGEPDB")
 
     def test_partial_record_from_another_database_refuses_resume(self) -> None:
         bundle = self._make_two_ddl_bundle("db-partial-rel")
@@ -2995,21 +3066,21 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertEqual(self._stage("db-partial-rel")[0], 1)
         partial_path = bundle / "state" / "staging.partial.json"
         partial = json.loads(partial_path.read_text(encoding="utf-8"))
-        self.assertEqual(partial["identities"], {"APP_CODE": {"dbUniqueName": "STAGEDB_UNQ"}})
+        self.assertEqual(partial["identities"], {"APP_CODE": {"dbUniqueName": "STAGEDB_UNQ", "conName": "STAGEPDB"}})
         self._set_staging_db("STAGEDB2_UNQ")
         self._fail_at(None)
         code, _, err = self._run_staging("db-partial-rel", "STAGEDB2_UNQ", "--resume")
         self.assertEqual(code, 1)
         self.assertIn("--resume: releases/db-partial-rel/state/staging.partial.json was recorded on database "
-                      "STAGEDB_UNQ (schema APP_CODE); this target is STAGEDB2_UNQ", err)
+                      "STAGEDB_UNQ (CON_NAME=STAGEPDB) (schema APP_CODE); this target is STAGEDB2_UNQ", err)
         self.assertEqual(self._read_state()["appliedSteps"], [])
-        # A partial record written without a database name still resumes
+        # A legacy partial record without target identity cannot authorize a resume.
         partial.pop("identities")
         partial_path.write_text(json.dumps(partial), encoding="utf-8", newline="\n")
         code, _, err = self._run_staging("db-partial-rel", "STAGEDB2_UNQ", "--resume")
-        self.assertEqual(code, 0, err)
-        self.assertEqual(self._read_state()["appliedSteps"],
-                         ["01-ddl/002-add-note.sql", "02-code/orders_pkg_package_body.sql"])
+        self.assertEqual(code, 1, err)
+        self.assertIn("missing DB_UNIQUE_NAME", err)
+        self.assertEqual(self._read_state()["appliedSteps"], [])
 
     def test_plan_names_first_unfinished_ddl_and_flags_old_partial_records(self) -> None:
         bundle = self._make_two_ddl_bundle("plan-age-rel")
@@ -3151,6 +3222,44 @@ class ReleaseBundleTests(unittest.TestCase):
         code, _, err = self._run_cli(["run", "prod-stale-rel", "--env", "prod", "--confirm-target", "PRODDB_UNQ"])
         self.assertEqual(code, 1)
         self.assertIn("differs from what staging received: 02-code/orders_pkg_package_body.sql", err)
+
+    def test_prod_refuses_unrehearsed_or_unrecorded_execution_plan(self) -> None:
+        self._git_init()
+        for change in ("order", "schema", "legacy"):
+            with self.subTest(change=change):
+                slug = f"prod-plan-{change}"
+                bundle = self._make_two_ddl_bundle(slug)
+                self.assertEqual(self._stage(slug)[0], 0)
+                manifest_path = bundle / "release.json"
+                state_path = bundle / "state/staging.json"
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                state = json.loads(state_path.read_text(encoding="utf-8"))
+                expected = [{"file": step["file"], "schema": step["schema"], "section": section}
+                            for section in ("ddl", "code", "ords", "verify") for step in manifest.get(section, [])]
+                self.assertEqual(state.get("executionPlan"), expected)
+                candidate = json.loads(json.dumps(manifest))
+                receipt = dict(state)
+                if change == "order":
+                    candidate["ddl"].reverse()
+                elif change == "schema":
+                    receipt["executionPlan"] = [{**expected[0], "schema": "APP_OTHER"}, *expected[1:]]
+                else:
+                    receipt.pop("executionPlan", None)
+                manifest_path.write_text(json.dumps(candidate), encoding="utf-8")
+                state_path.write_text(json.dumps(receipt), encoding="utf-8")
+                if change == "order":
+                    # A no-op staging delta must not certify the new order.
+                    self._reset_calls()
+                    code, _, err = self._stage(slug)
+                    self.assertEqual(code, 0, err)
+                    self.assertEqual(self._read_state()["appliedSteps"], [])
+                self._git_commit_all(f"changed {change} after staging")
+                code, _, err = self._run_cli([
+                    "run", slug, "--env", "prod", "--confirm-target", "PRODDB_UNQ",
+                ])
+                self.assertEqual(code, 1, err)
+                self.assertIn("execution plan", err)
+                self.assertIn("re-run staging", err)
 
     def test_prod_no_staging_proof_records_override(self) -> None:
         self._git_init()
