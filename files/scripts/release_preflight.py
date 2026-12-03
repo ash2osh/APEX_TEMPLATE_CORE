@@ -18,8 +18,9 @@ from typing import Any
 
 from .db_targets import Target
 from .release_state import (
-    PARTIAL_STALE_DAYS, database_conflicts, effective_status, record_age_days, recorded_databases, resumable_steps,
-    select_steps,
+    PARTIAL_STALE_DAYS, StateError, database_conflicts, effective_status, legacy_identity_schemas,
+    partial_invalid_baseline,
+    record_age_days, recorded_execution_plan, resumable_steps, select_steps, state_identities,
 )
 from .sqlcl_session import bash_command
 from .release_base import (
@@ -36,7 +37,7 @@ from .release_git import (
     _resolve_and_materialize_prod_apps,
 )
 from .release_gate import (
-    _GateRefused, _bundle_fingerprints, _bundle_gate, _collect_step_items, _load_env_partial, _load_env_state,
+    _GateRefused, _bundle_execution_plan, _bundle_fingerprints, _bundle_gate, _collect_step_items, _load_env_partial, _load_env_state,
     _superseded_json, _superseded_line,
 )
 
@@ -126,10 +127,12 @@ def _preflight_bundle(
     current_shas, app_shas = _bundle_fingerprints(
         repo_root, all_steps, apps, step_texts=pinned_step_texts, app_dirs=materialized_app_dirs
     )
+    execution_plan = _bundle_execution_plan(all_steps, schemas)
     to_apply, skipped = select_steps(current_shas, env_state, full=full or env == "prod")
     # ASHARIF 2026-11-25: --resume skips the 01-ddl steps a failed run finished, while their text is unchanged.
     partial = _load_env_partial(bundle_dir, slug, env)
     resumed: list[str] = []
+    resume_baseline: dict[str, set[tuple[str, str]]] = {}
     resume_changed: list[str] = []
     if resume:
         if env == "prod":
@@ -144,6 +147,15 @@ def _preflight_bundle(
         finished, resume_changed = resumable_steps(partial, current_shas, ddl_files)
         resumed = [rel for rel in finished if rel in to_apply]
         to_apply = [rel for rel in to_apply if rel not in set(resumed)]
+    # ASHARIF 2026-12-03: an unchanged file routed to a different schema cannot be reused.
+    routes = {step["file"]: step for step in execution_plan}
+    for record, reused in ((env_state, skipped), (partial, resumed)):
+        previous_plan = recorded_execution_plan(record)
+        if previous_plan is not None:
+            moved = [step["file"] for step in previous_plan if step["file"] in reused and routes[step["file"]] != step]
+            if moved:
+                raise ReleaseError("schema or section changed for completed steps: " + ", ".join(moved)
+                                   + "; rerun with --full or move the record aside")
     recorded_steps = (env_state or {}).get("steps") or {}
     drift_candidates = {
         s.rel_file: s
@@ -240,25 +252,35 @@ def _preflight_bundle(
                         f"expected {step.base_sha256[:12]}..., live {live_sha[:12]}... (diff: {diff_path.relative_to(repo_root).as_posix()})"
                     )
 
-    # ASHARIF 2026-11-26: a state or partial record written on another database is refused, unless --full
-    # (which replaces the state record). Never applied to prod: its gate compares files, not databases.
-    if env != "prod" and not full:
-        live_dbs = {schema: ident.get("db_unique_name", "") for schema, ident in identities.items()}
-        recorded_state_dbs = recorded_databases(((env_state or {}).get("lastRun") or {}).get("identities"))
-        for schema, recorded, now in database_conflicts(recorded_state_dbs, live_dbs):
+    # ASHARIF 2026-11-26: a state or partial record written on another database (or PDB) is refused, unless
+    # --full (which replaces the state record). Never applied to prod: its gate compares files, not databases.
+    live_targets = state_identities(identities)
+    if env != "prod" and env_state is not None and not full:
+        recorded_targets = (env_state.get("lastRun") or {}).get("identities")
+        legacy = legacy_identity_schemas(recorded_targets, live_targets)
+        if legacy:
+            gate.notes.append(
+                f"releases/{slug}/state/{env}.json has no CON_NAME for {', '.join(legacy)} (older record); "
+                "matched on DB_UNIQUE_NAME only. This run records the container."
+            )
+        for schema, recorded, now in database_conflicts(recorded_targets, live_targets, legacy_ok=True):
             raise ReleaseError(
                 f"releases/{slug}/state/{env}.json was recorded on database {recorded} (schema {schema}); "
                 f"this target is {now}. Rerun with --full to apply every step (the record is then replaced), "
                 "or move the state file aside."
             )
-    if env != "prod" and resume and partial is not None:
-        live_dbs = {schema: ident.get("db_unique_name", "") for schema, ident in identities.items()}
-        for schema, recorded, now in database_conflicts(recorded_databases(partial.get("identities")), live_dbs):
+    if resume and partial is not None:
+        for schema, recorded, now in database_conflicts(partial.get("identities"), live_targets):
             raise ReleaseError(
                 f"--resume: releases/{slug}/state/{env}.partial.json was recorded on database {recorded} "
-                f"(schema {schema}); this target is {now}. Run without --resume (every step runs again), "
-                "or move the partial record aside."
+                f"(schema {schema}); this target is {now}. Rerun with --full or move the partial record aside."
             )
+        try:
+            resume_baseline = partial_invalid_baseline(partial, dict.fromkeys(
+                step.schema for step in all_steps
+            ))
+        except StateError as exc:
+            raise ReleaseError(str(exc)) from exc
 
     run_set = set(to_apply) | set(drifted)
     steps = [s for s in all_steps if s.section == "verify" or s.rel_file in run_set]
@@ -282,7 +304,10 @@ def _preflight_bundle(
         apps_to_deploy = list(apps)
     staging_proof = "not-applicable"
     if env == "prod":
-        effective, mismatches = effective_status(manifest, current_shas, app_shas, staging_state, superseded=superseded_files)
+        effective, mismatches = effective_status(
+            manifest, current_shas, app_shas, staging_state,
+            superseded=superseded_files, execution_plan=execution_plan,
+        )
         if effective == "staged":
             staging_proof = "matched staging"
         else:
@@ -296,7 +321,9 @@ def _preflight_bundle(
                 else:
                     failures.append(
                         "bundle differs from what staging received: " + ", ".join(mismatches)
-                        + "; rerun staging, or pass --no-staging-proof"
+                        + "; " + ("re-run staging with --full" if any("execution plan" in item for item in mismatches)
+                                   else "rerun staging")
+                        + ", or pass --no-staging-proof"
                     )
 
     ords_steps = [s for s in steps if s.section == "ords"]
@@ -427,6 +454,9 @@ def _preflight_bundle(
         skipped=skipped_files,
         drifted=drifted,
         current_shas=current_shas,
+        bundle_steps=all_steps,
+        execution_plan=execution_plan,
+        resume_baseline=resume_baseline,
         app_shas=app_shas,
         apps_to_deploy=apps_to_deploy,
         env_state=env_state,

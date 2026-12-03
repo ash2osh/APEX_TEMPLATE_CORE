@@ -25,7 +25,7 @@ from .release_source import compute_source_sha256
 from .release_manifest import _load_and_validate_manifest, _load_env, _resolve_schema_target
 from .release_session import _default_code_filename, _fetch_schema_objects, _format_collected_sql, _source_text_for_hash
 from .release_gate import (
-    _bundle_fingerprints, _latest_deployed_copy, _load_env_state, _other_bundle_copies, _status_label,
+    _bundle_execution_plan, _bundle_fingerprints, _latest_deployed_copy, _load_env_state, _other_bundle_copies, _status_label,
     _superseded_json,
 )
 
@@ -60,10 +60,14 @@ def cmd_list(repo_root: Path, fmt: str) -> int:
             }
             # ASHARIF 2026-11-25: effective status from the files and state/staging.json
             try:
-                _m, list_steps, _s, list_apps, _f = _load_and_validate_manifest(child, child.name)
+                _m, list_steps, list_schemas, list_apps, _f = _load_and_validate_manifest(child, child.name)
                 current, app_shas = _bundle_fingerprints(repo_root, list_steps, list_apps)
                 staging_state = _load_env_state(child, child.name, "staging")
-                effective, mismatches = effective_status(data, current, app_shas, staging_state)
+                effective, mismatches = effective_status(
+                    data, current, app_shas, staging_state,
+                    superseded=[step.rel_file for step in list_steps if step.superseded_by is not None],
+                    execution_plan=_bundle_execution_plan(list_steps, list_schemas),
+                )
                 entry["effectiveStatus"] = effective
                 entry["notOnStaging"] = mismatches
                 entry["label"] = _status_label(effective, mismatches, len(current) + len(app_shas), staging_state is not None)
@@ -120,12 +124,15 @@ def cmd_status(
     bundle_dir = _safe_bundle_dir(repo_root, slug)
     if not bundle_dir.is_dir():
         raise ReleaseError(f"release bundle not found: releases/{slug}")
-    manifest, steps, _schemas, apps, _forbidden = _load_and_validate_manifest(bundle_dir, slug)
+    manifest, steps, schemas, apps, _forbidden = _load_and_validate_manifest(bundle_dir, slug)
     current, app_shas = _bundle_fingerprints(repo_root, steps, apps)
     states = {name: _load_env_state(bundle_dir, slug, name) for name in ENVIRONMENTS}
     superseded_steps = [s for s in steps if s.superseded_by is not None]
     superseded_files = [s.rel_file for s in superseded_steps]
-    effective, _mismatches = effective_status(manifest, current, app_shas, states["staging"], superseded=superseded_files)
+    effective, _mismatches = effective_status(
+        manifest, current, app_shas, states["staging"], superseded=superseded_files,
+        execution_plan=_bundle_execution_plan(steps, schemas),
+    )
 
     def mark(recorded: Any, sha: str, key: str) -> str:
         if not isinstance(recorded, dict):

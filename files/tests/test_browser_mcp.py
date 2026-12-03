@@ -73,6 +73,36 @@ class BrowserMcpTests(unittest.TestCase):
             for relative in paths
         }
 
+    def test_literal_managed_table_refuses_duplicate_setup(self) -> None:
+        repo = self.make_repo()
+        path = repo / ".codex/config.toml"
+        path.parent.mkdir()
+        for header in ("[mcp_servers.'chrome-devtools']", "[ 'mcp_servers' . 'chrome-devtools' ]"):
+            with self.subTest(header=header):
+                path.write_text(header + '\ncommand = "npx"\nargs = ["original"]\n', encoding="utf-8")
+                before = self.config_files(repo)
+                result = self.run_setup(repo, "chrome")
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("outside the managed block", result.stderr)
+                self.assertEqual(self.config_files(repo), before)
+
+    @unittest.skipUnless(sys.version_info >= (3, 11), "tomllib unavailable")
+    def test_invalid_toml_refuses_setup_and_status(self) -> None:
+        repo = self.make_repo()
+        result = self.run_setup(repo, "chrome")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        path = repo / ".codex/config.toml"
+        path.write_text("[unclosed\n", encoding="utf-8")
+        before = self.config_files(repo)
+        result = self.run_setup(repo, "chrome")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("TOML", result.stderr)
+        self.assertEqual(self.config_files(repo), before)
+        result = subprocess.run([sys.executable, str(SCRIPT), "--repo-root", str(repo), "status"],
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("TOML", result.stderr)
+
     def test_setup_choice_writes_selected_servers(self) -> None:
         repo = self.make_repo()
         selected = {
@@ -388,7 +418,7 @@ class BrowserMcpTests(unittest.TestCase):
         )
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(json.loads((repo / ".browser-mcp-selection.json").read_text())['selection'], "firefox")
+        self.assertEqual(json.loads((repo / ".browser-mcp-selection.json").read_text(encoding="utf-8"))['selection'], "firefox")
 
 
 if __name__ == "__main__":

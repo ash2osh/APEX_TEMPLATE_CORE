@@ -41,7 +41,7 @@
     },
     {
       "path": "scripts/browser_mcp.py",
-      "sha256": "02a87cd4d59a5197f950d60e0a4e810f143f1b76a19958cc75d42384e2529b7b",
+      "sha256": "daab7bae19ab5b1e331152ba38ac59fb46c2631c354bd00882e0d0ff500a00ed",
       "executable": true
     },
     {
@@ -266,12 +266,12 @@
     },
     {
       "path": "scripts/release_base.py",
-      "sha256": "55b1998807b3eb5457b114b1f848dbf75eec4a9b363b266d29745fe40cec79a1",
+      "sha256": "7a5b44e6b1d9ebaf34575c029823b45eec9e5fac79837159cacc485c23b501f4",
       "executable": false
     },
     {
       "path": "scripts/release_commands.py",
-      "sha256": "3c773f425d89a651e072877f61841e565abb6f53ba8f73b336ea401edfb7167f",
+      "sha256": "e6bf7329d5969e84980ce5d039a713b8cb009feec7b27c76ae8cd4549de04714",
       "executable": false
     },
     {
@@ -281,7 +281,7 @@
     },
     {
       "path": "scripts/release_gate.py",
-      "sha256": "456aec272c85423caea6d1b1ce20b1f3e9ac0dc724205161c06ee4f0cb02ef92",
+      "sha256": "b6cd66f093f7e98a4d2e4de8fb933ebbc2a7b65e8445acc11acc588a08f020d6",
       "executable": false
     },
     {
@@ -296,17 +296,17 @@
     },
     {
       "path": "scripts/release_preflight.py",
-      "sha256": "90219c64b0bd4260d06fcf46ecac9e376ba91fb8552701ec7de749d2a9d35de1",
+      "sha256": "c4d2dfd9bddad606e00e5054654f903aabd786e9cbdcdc956e17e1c234288710",
       "executable": false
     },
     {
       "path": "scripts/release_record.py",
-      "sha256": "390d324992d5b8220c51eb3ae41816ea4ff7a07a333c4d6c85d00484c6cc154d",
+      "sha256": "9aa6708630c7620b619747281cacbca27d0debec1c437e0a273fb849516f1369",
       "executable": false
     },
     {
       "path": "scripts/release_run.py",
-      "sha256": "77b281e3672dd5718088c7c4996838069d6b4c959c4996971c01499a52e58a3b",
+      "sha256": "5f5d7b7abe81d6322605a8f339fa368b024b31b52b936aeba142e2693250644e",
       "executable": false
     },
     {
@@ -321,7 +321,7 @@
     },
     {
       "path": "scripts/release_state.py",
-      "sha256": "f890d20eff8d5e2d23674d36c5beecd2202012a394c36f23a9035cbf73982d9f",
+      "sha256": "a1f9bf74c66379af64f474d0a14554dd66d4428a4338c874d708c5c9b099477f",
       "executable": false
     },
     {
@@ -431,7 +431,7 @@
     },
     {
       "path": "scripts/workflow_skills.py",
-      "sha256": "e6f341c7504bf72539a192773ee290f1417883b93907c63232ff6ffe4b44be25",
+      "sha256": "48285ebfc3e166bc92808f1cdebd47667a0609fe303cb763279ae22615b86bbd",
       "executable": false
     },
     {
@@ -541,7 +541,7 @@
     },
     {
       "path": "tests/test_browser_mcp.py",
-      "sha256": "0efb0152120abcd12e303b3da8c07ed43a250faeff4c0f7e7ea7a1589a26168e",
+      "sha256": "b7cdc44633e2a30461dedd84ecbba1f5170de28a6aefbb383b32cac80e14057e",
       "executable": false
     },
     {
@@ -771,7 +771,7 @@
     },
     {
       "path": "tests/test_release.py",
-      "sha256": "758151c069180881a4be7c38d26de1e0b7e8ffc2c7c7b5b13dfa7e7e8a9e17da",
+      "sha256": "815e98510baf46d88936e4bb514eda78ebe9fc3b14da3e1fa48f450bd711b343",
       "executable": false
     },
     {
@@ -786,7 +786,7 @@
     },
     {
       "path": "tests/test_release_state.py",
-      "sha256": "fd539ef996a511571c43c72a2a18733d851cb74b2084a6073b3747d1634c7aa1",
+      "sha256": "6e6e755bde56a98314a7f0c7c28292e9f6eb58949423e443f079118c0ff4621e",
       "executable": false
     },
     {
@@ -891,7 +891,7 @@
     },
     {
       "path": "tests/test_workflow_skills.py",
-      "sha256": "245f5b7a0bcf334195325a93205fff88db5c710eeb5b6837bb5e315ce84a5cdc",
+      "sha256": "9adc273626c077285b493cb5afca323018f204f2b55bd96e68c3f3afbd6536e7",
       "executable": false
     },
     {

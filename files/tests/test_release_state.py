@@ -31,26 +31,44 @@ class ReleaseStateTests(unittest.TestCase):
     def test_recorded_databases_skip_entries_without_a_name(self) -> None:
         recorded = rs.recorded_databases({"A": {"dbUniqueName": "FREE"}, "B": {"dbUniqueName": ""}, "C": {}, "D": "x"})
         self.assertEqual(recorded, {"A": "FREE"})
-        self.assertEqual(rs.database_conflicts(recorded, {"A": "FREEX"}), [("A", "FREE", "FREEX")])
-        self.assertEqual(rs.database_conflicts(recorded, {"A": "free"}), [])
-        self.assertEqual(rs.database_conflicts(recorded, {}), [])
+
+    def test_database_conflicts_requires_database_and_container_per_schema(self) -> None:
+        recorded = {"A": {"dbUniqueName": "FREE", "conName": "PDB1"}}
+        self.assertEqual(rs.database_conflicts(recorded, {"A": {"dbUniqueName": "free", "conName": "pdb1"}}), [])
+        self.assertEqual(rs.database_conflicts(recorded, {"A": {"dbUniqueName": "FREE", "conName": "PDB2"}}),
+                         [("A", "FREE (CON_NAME=PDB1)", "FREE (CON_NAME=PDB2)")])
+        self.assertEqual(rs.database_conflicts({}, recorded),
+                         [("A", "missing DB_UNIQUE_NAME (missing CON_NAME)", "FREE (CON_NAME=PDB1)")])
+
+    def test_database_conflicts_legacy_state_records_match_on_database_only(self) -> None:
+        live = {"A": {"dbUniqueName": "FREE", "conName": "PDB2"}}
+        legacy = {"A": {"dbUniqueName": "free"}}
+        self.assertEqual(rs.database_conflicts(legacy, live, legacy_ok=True), [])
+        self.assertEqual(rs.database_conflicts({}, live, legacy_ok=True), [])
+        self.assertEqual(rs.database_conflicts({"A": {"dbUniqueName": "OTHER"}}, live, legacy_ok=True),
+                         [("A", "OTHER (missing CON_NAME)", "FREE (CON_NAME=PDB2)")])
+        # A record that names its container is still compared on both, and strict mode refuses legacy records.
+        self.assertEqual(len(rs.database_conflicts({"A": {"dbUniqueName": "FREE", "conName": "PDB1"}}, live,
+                                                   legacy_ok=True)), 1)
+        self.assertEqual(len(rs.database_conflicts(legacy, live)), 1)
+        self.assertEqual(rs.legacy_identity_schemas(legacy, live), ["A"])
 
     def test_partial_from_another_database_keeps_no_finished_steps(self) -> None:
         sha = _sha("ALTER TABLE t ADD (c NUMBER);\n")
         current = {"01-ddl/001.sql": sha}
         old = {
             "steps": {"01-ddl/001.sql": {"sha256": sha, "at": "T", "commit": "c"}},
-            "identities": {"APP": {"dbUniqueName": "OLD_DB"}},
+            "identities": {"APP": {"dbUniqueName": "OLD_DB", "conName": "PDB1"}},
         }
         other = rs.build_partial(
             slug="rel-a", env="staging", current=current, finished=[], previous=old, at="T2", commit="c2",
-            error="ORA-00904", identities={"APP": {"db_unique_name": "NEW_DB"}},
+            error="ORA-00904", identities={"APP": {"db_unique_name": "NEW_DB", "con_name": "PDB1"}},
         )
         self.assertEqual(other["steps"], {})
-        self.assertEqual(other["identities"], {"APP": {"dbUniqueName": "NEW_DB"}})
+        self.assertEqual(other["identities"], {"APP": {"dbUniqueName": "NEW_DB", "conName": "PDB1"}})
         same = rs.build_partial(
             slug="rel-a", env="staging", current=current, finished=[], previous=old, at="T2", commit="c2",
-            error="ORA-00904", identities={"APP": {"db_unique_name": "OLD_DB"}},
+            error="ORA-00904", identities={"APP": {"db_unique_name": "OLD_DB", "con_name": "PDB1"}},
         )
         self.assertEqual(list(same["steps"]), ["01-ddl/001.sql"])
 
@@ -181,8 +199,9 @@ class ReleaseStateTests(unittest.TestCase):
         bundle = self.root / "releases" / "rel"
         current = {"01-ddl/a.sql": "s1", "01-ddl/b.sql": "s2", "02-code/c.sql": "s3"}
         self.assertIsNone(rs.load_partial(bundle, "rel", "dev"))
+        identities = {"APP": {"db_unique_name": "FREE", "con_name": "PDB1"}}
         partial = rs.build_partial(slug="rel", env="dev", current=current, finished=["01-ddl/a.sql"],
-                                   previous=None, at="T1", commit="c1", error="ORA-00904")
+                                   previous=None, at="T1", commit="c1", error="ORA-00904", identities=identities)
         rs.write_partial(bundle, "dev", partial)
         loaded = rs.load_partial(bundle, "rel", "dev")
         self.assertEqual(loaded["steps"], {"01-ddl/a.sql": {"sha256": "s1", "at": "T1", "commit": "c1"}})
@@ -192,10 +211,10 @@ class ReleaseStateTests(unittest.TestCase):
         self.assertEqual(rs.resumable_steps(loaded, edited, ddl), ([], ["01-ddl/a.sql"]))
         # A second failure keeps earlier finished steps that still match and adds the new ones
         again = rs.build_partial(slug="rel", env="dev", current=current, finished=["01-ddl/b.sql"],
-                                 previous=loaded, at="T2", commit="c2", error="x")
+                                 previous=loaded, at="T2", commit="c2", error="x", identities=identities)
         self.assertEqual(set(again["steps"]), {"01-ddl/a.sql", "01-ddl/b.sql"})
         dropped = rs.build_partial(slug="rel", env="dev", current=edited, finished=[],
-                                   previous=loaded, at="T2", commit="c2", error="x")
+                                   previous=loaded, at="T2", commit="c2", error="x", identities=identities)
         self.assertEqual(dropped["steps"], {})
         self.assertTrue(rs.clear_partial(bundle, "dev"))
         self.assertFalse(rs.clear_partial(bundle, "dev"))

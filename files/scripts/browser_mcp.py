@@ -14,6 +14,9 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+if sys.version_info >= (3, 11):
+    import tomllib
+
 CHOICES = ("chrome", "firefox", "both", "none")
 BEGIN_MARKER = "# BEGIN team-template browser MCP settings"
 END_MARKER = "# END team-template browser MCP settings"
@@ -55,7 +58,7 @@ for browser in BROWSERS.values():
 MANAGED_TOML_NAMES = {browser["server_name"] for browser in BROWSERS.values()}
 MANAGED_TOML_NAMES.add("chrome-devtools-mcp")
 TOML_TABLE_RE = re.compile(
-    r'^\s*\[\s*mcp_servers\.(?:"([^"]+)"|([A-Za-z0-9_-]+))\s*\]\s*(?:#.*)?$'
+    r"""^\s*\[\s*(?:mcp_servers|"mcp_servers"|'mcp_servers')\s*\.\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*\]\s*(?:#.*)?$"""
 )
 
 
@@ -139,7 +142,16 @@ def toml_managed_table(line: str) -> str | None:
     match = TOML_TABLE_RE.match(line)
     if not match:
         return None
-    return match.group(1) or match.group(2)
+    return next(name for name in match.groups() if name is not None)
+
+
+def validate_codex_config(path: Path, content: str) -> None:
+    # ASHARIF 2026-12-03: TOML parsing also catches duplicates expressed through dotted keys.
+    if sys.version_info >= (3, 11):
+        try:
+            tomllib.loads(content)
+        except tomllib.TOMLDecodeError as exc:
+            raise SetupError(f"{path} has invalid TOML: {exc}") from exc
 
 
 def render_codex_config(path: Path, choice: str) -> bytes | None:
@@ -199,6 +211,7 @@ def render_codex_config(path: Path, choice: str) -> bytes | None:
     rendered = prefix + "".join(block) + suffix
     if not rendered:
         return None
+    validate_codex_config(path, rendered)
     return rendered.encode("utf-8")
 
 
@@ -341,6 +354,12 @@ def setup(repo_root: Path, choice: str | None, *, yes: bool = False) -> int:
 
 
 def status(repo_root: Path) -> int:
+    codex_path = repo_root / ".codex" / "config.toml"
+    if codex_path.exists():
+        try:
+            validate_codex_config(codex_path, codex_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError) as exc:
+            raise SetupError(f"cannot read {codex_path}: {exc}") from exc
     path = repo_root / STATE_FILE
     if not path.exists():
         print("Browser MCP is not configured for this checkout. Run: scripts/team.sh mcp setup")
