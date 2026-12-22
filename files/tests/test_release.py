@@ -251,6 +251,15 @@ if "RELEASE_BEFORE_INVALID_BEGIN" in driver:
     print("RELEASE_BEFORE_INVALID_VERIFIED")
     sys.exit(0)
 
+if "RELEASE_RECOMPILE_DONE" in driver:
+    _check_identity_guards()
+    # Objects named in recompileFixes become valid; every other invalid object stays invalid.
+    fixes = env_state.get("recompileFixes", [])
+    env_state["afterInvalids"] = [o for o in env_state.get("afterInvalids", []) if o["objectName"] not in fixes]
+    Path(state_path).write_text(json.dumps(state), encoding="utf-8")
+    print("RELEASE_RECOMPILE_DONE")
+    sys.exit(0)
+
 if "RELEASE_BATCH_APPLIED" in driver:
     _check_identity_guards()
     _check_step_guards()
@@ -2879,6 +2888,51 @@ class ReleaseBundleTests(unittest.TestCase):
             raise KeyboardInterrupt
 
         return mock.patch.object(release_session, "_run_driver", stop)
+
+    def _run_with_stale(self, slug: str, fixes: list[str], **env_state: object) -> tuple[int, str, str, list[dict]]:
+        self._make_two_ddl_bundle(slug)
+        state = self._read_state()
+        state["envs"]["staging"].update(
+            beforeInvalids=[{"objectType": "VIEW", "objectName": "OLD_BROKEN_V"}],
+            afterInvalids=[{"objectType": "VIEW", "objectName": "OLD_BROKEN_V"},
+                           {"objectType": "PACKAGE BODY", "objectName": "CALLER_PKG"}],
+            recompileFixes=fixes, **env_state)
+        state["calls"] = []
+        self._write_state(state)
+        code, out, err = self._stage(slug)
+        return code, out, err, [c for c in self._read_state()["calls"] if c["driverName"] == "release-recompile.sql"]
+
+    def test_run_recompiles_only_the_objects_it_made_invalid(self) -> None:
+        # ASHARIF 2026-12-22: a replaced spec leaves its callers INVALID; the run recompiles them instead of refusing
+        code, out, err, calls = self._run_with_stale("stale-rel", ["CALLER_PKG"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(calls), 1)
+        self.assertIn('ALTER PACKAGE "APP_CODE"."CALLER_PKG" COMPILE BODY REUSE SETTINGS', calls[0]["driver"])
+        self.assertNotIn("OLD_BROKEN_V", calls[0]["driver"])
+        report = Path(re.search(r"Report:\s*(.+\.md)", out).group(1).strip()).read_text(encoding="utf-8")
+        self.assertIn("new_invalid=0", report)
+        self.assertIn("recompiled after apply: `PACKAGE BODY CALLER_PKG`", report)
+
+    def test_run_refuses_an_object_that_stays_invalid_after_the_recompile(self) -> None:
+        code, _, err, calls = self._run_with_stale("broken-rel", [])
+        self.assertEqual(code, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("PACKAGE BODY CALLER_PKG (still invalid after a recompile)", err)
+
+    def test_run_does_not_recompile_when_its_own_code_has_errors(self) -> None:
+        errors = [{"objectType": "PACKAGE BODY", "objectName": "ORDERS_PKG", "line": 1, "position": 1, "text": "PLS-00201"}]
+        code, _, err, calls = self._run_with_stale("error-rel", ["CALLER_PKG"], codeErrors=errors)
+        self.assertEqual(code, 1)
+        self.assertEqual(calls, [])
+        self.assertIn("Compilation errors", err)
+
+    def test_recompile_driver_guards_the_target_and_quotes_names(self) -> None:
+        target = release.Target("staging", "stage_conn", "APP_LOGIN", "APP_CODE", "staging")
+        sql = release._render_recompile_driver(target, [("VIEW", "It's"), ("JOB", "J1")], confirm_target="STAGEDB_UNQ")
+        self.assertLess(sql.index("-20901"), sql.index("ALTER VIEW"))
+        self.assertIn("""'ALTER VIEW "APP_CODE"."It''s" COMPILE'""", sql)
+        self.assertNotIn("J1", sql)
+        self.assertEqual(release._render_recompile_driver(target, [("JOB", "J1")]), "")
 
     def test_resume_checks_original_invalids_even_without_remaining_sql(self) -> None:
         for remaining in (False, True):

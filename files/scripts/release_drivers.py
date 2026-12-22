@@ -450,6 +450,68 @@ def _render_post_apply_driver(
     return "\n".join(lines)
 
 
+# ASHARIF 2026-12-22: the statement that recompiles each object type; REUSE SETTINGS keeps the PL/SQL compiler settings.
+_RECOMPILE_SQL = {
+    "PACKAGE": "ALTER PACKAGE {name} COMPILE SPECIFICATION REUSE SETTINGS",
+    "PACKAGE BODY": "ALTER PACKAGE {name} COMPILE BODY REUSE SETTINGS",
+    "TYPE": "ALTER TYPE {name} COMPILE SPECIFICATION REUSE SETTINGS",
+    "TYPE BODY": "ALTER TYPE {name} COMPILE BODY REUSE SETTINGS",
+    "PROCEDURE": "ALTER PROCEDURE {name} COMPILE REUSE SETTINGS",
+    "FUNCTION": "ALTER FUNCTION {name} COMPILE REUSE SETTINGS",
+    "TRIGGER": "ALTER TRIGGER {name} COMPILE REUSE SETTINGS",
+    "VIEW": "ALTER VIEW {name} COMPILE",
+    "MATERIALIZED VIEW": "ALTER MATERIALIZED VIEW {name} COMPILE",
+    "SYNONYM": "ALTER SYNONYM {name} COMPILE",
+}
+
+
+def _render_recompile_driver(
+    target: Target,
+    objects: Sequence[tuple[str, str]],
+    *,
+    confirm_target: str | None = None,
+    preflight_con_name: str | None = None,
+) -> str:
+    """Render the driver that recompiles the objects this run made invalid; "" when none of them can be recompiled.
+
+    Replacing a package spec marks its dependents INVALID until something compiles them. The statements ignore their
+    own errors on purpose: the post-apply check that follows decides whether an object is still invalid.
+    """
+    def quoted(name: str) -> str:
+        return '"' + name.replace('"', '""') + '"'
+
+    statements = [
+        _RECOMPILE_SQL[obj_type].format(name=f"{quoted(target.schema)}.{quoted(obj_name)}")
+        for obj_type, obj_name in objects
+        if obj_type in _RECOMPILE_SQL
+    ]
+    if not statements:
+        return ""
+    lines = [RESTRICTED_DRIVER_MARKER, *_apply_session_prelude(target)]
+    lines.extend(_target_identity_guard_lines(target, confirm_target=confirm_target, preflight_con_name=preflight_con_name))
+    lines.extend([
+        "SET DEFINE OFF",
+        "DECLARE",
+        "  PROCEDURE recompile(p_sql IN VARCHAR2) IS",
+        "  BEGIN",
+        "    EXECUTE IMMEDIATE p_sql;",
+        "  EXCEPTION WHEN OTHERS THEN",
+        "    NULL; -- still invalid: the check after this session reports it",
+        "  END;",
+        "BEGIN",
+        "  -- Two passes: compiling one object can invalidate another that was compiled before it.",
+        "  FOR pass IN 1 .. 2 LOOP",
+        *(f"    recompile({_sql_literal(statement)});" for statement in statements),
+        "  END LOOP;",
+        "END;",
+        "/",
+        "PROMPT RELEASE_RECOMPILE_DONE",
+        driver_epilogue(True),
+        "",
+    ])
+    return "\n".join(lines)
+
+
 def _render_verify_driver(
     target: Target,
     verify_steps: Sequence[BundleStep],

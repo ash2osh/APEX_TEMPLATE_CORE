@@ -125,7 +125,7 @@ from .release_preflight import (
 from .release_drivers import (
     _apply_session_prelude, _before_invalids_lines, _invalid_set, _new_object_guard_lines, _patch_base_guard_lines,
     _post_apply_lines, _render_apply_driver, _render_batch_apply_driver, _render_before_invalids_driver,
-    _render_post_apply_driver, _render_verify_driver, _sql_step_lines, _target_identity_guard_lines,
+    _render_post_apply_driver, _render_recompile_driver, _render_verify_driver, _sql_step_lines, _target_identity_guard_lines,
 )
 from .release_record import (
     _call_app_deployer, _capture_live_hashes, _interrupt_on_signals, _invoke_app_deploy, _record_run_state,

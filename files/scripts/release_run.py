@@ -29,7 +29,7 @@ from .release_git import _git_create_release_tag, _git_head_sha, _verify_prod_gi
 from .release_preflight import _plan_lines, _preflight_bundle
 from .release_drivers import (
     _invalid_set, _render_apply_driver, _render_batch_apply_driver, _render_before_invalids_driver,
-    _render_post_apply_driver, _render_verify_driver,
+    _render_post_apply_driver, _render_recompile_driver, _render_verify_driver,
 )
 from .release_record import _call_app_deployer, _capture_live_hashes, _invoke_app_deploy, _record_run_state
 
@@ -80,6 +80,7 @@ class RunContext:
     before_invalids: dict[str, set[tuple[str, str]]] = field(default_factory=dict)
     after_invalids: dict[str, set[tuple[str, str]]] = field(default_factory=dict)
     new_invalids: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+    recompiled: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     warnings_by_schema: dict[str, list[Mapping[str, Any]]] = field(default_factory=dict)
     timings: dict[str, float] = field(default_factory=dict)
     completed_phases: list[str] = field(default_factory=list)
@@ -301,7 +302,8 @@ def _check_post_apply(ctx: RunContext, schema: str, post_payload: Mapping[str, A
     ctx.new_invalids[schema] = delta
     if delta:
         names = ", ".join(f"{t} {n}" for t, n in delta)
-        raise ReleaseError(f"New invalid objects appeared in {schema}: {names}")
+        tried = " (still invalid after a recompile)" if schema in ctx.recompiled else ""
+        raise ReleaseError(f"New invalid objects appeared in {schema}: {names}{tried}")
 
     expected_map = {
         (str(item.get("objectType", "")).upper(), str(item.get("objectName", "")).upper()): str(
@@ -333,6 +335,64 @@ def _check_post_apply(ctx: RunContext, schema: str, post_payload: Mapping[str, A
             f"Expected code object(s) not VALID in {ctx.targets[schema].schema} after apply: "
             + ", ".join(non_valid_expected)
         )
+
+
+def _read_post_apply(ctx: RunContext, schema: str, code_steps: Sequence[BundleStep], run_name: str) -> Mapping[str, Any]:
+    """Read ALL_ERRORS and the invalid objects of one schema in a read-only session."""
+    driver_sql = _render_post_apply_driver(
+        ctx.targets[schema],
+        code_steps,
+        confirm_target=ctx.confirm_target,
+        preflight_con_name=ctx.identities[schema].get("con_name"),
+    )
+    output = _run_driver(
+        ctx.runner,
+        ctx.targets[schema],
+        ctx.tmp_path / f"{run_name}-{schema}",
+        "release-post-apply.sql",
+        driver_sql,
+        phase="postconditions",
+        environ=ctx.values,
+    )
+    return _extract_framed_json(output, "POST_APPLY")
+
+
+def _recompile_and_check(
+    ctx: RunContext, schema: str, post_payload: Mapping[str, Any], code_steps: Sequence[BundleStep]
+) -> None:
+    """Check one schema after apply; first recompile, once, the objects this run made invalid.
+
+    ASHARIF 2026-12-22: replacing a package spec leaves its dependents INVALID although they compile. Objects that were
+    already invalid before the run are never touched, and an object that does not compile still refuses the run.
+    """
+    _say(f"  Checking {schema}: compile errors and new invalid objects")
+    stale = sorted(_invalid_set(post_payload.get("invalids") or []) - ctx.before_invalids[schema])
+    if stale and not post_payload.get("errors"):
+        driver_sql = _render_recompile_driver(
+            ctx.targets[schema],
+            stale,
+            confirm_target=ctx.confirm_target,
+            preflight_con_name=ctx.identities[schema].get("con_name"),
+        )
+        if driver_sql:
+            _say(f"  {schema}: recompiling {len(stale)} object(s) this run made invalid: "
+                 + ", ".join(f"{t} {n}" for t, n in stale))
+            output = _run_driver(
+                ctx.runner,
+                ctx.targets[schema],
+                ctx.tmp_path / f"recompile-{schema}",
+                "release-recompile.sql",
+                driver_sql,
+                phase="apply",
+                environ=ctx.values,
+            )
+            if "RELEASE_RECOMPILE_DONE" not in set(output.splitlines()):
+                raise ReleaseError(f"Recompile did not emit RELEASE_RECOMPILE_DONE for {schema}")
+            post_payload = _read_post_apply(ctx, schema, code_steps, "post-recompile")
+            still_invalid = _invalid_set(post_payload.get("invalids") or [])
+            ctx.recompiled[schema] = [item for item in stale if item not in still_invalid]
+    _check_post_apply(ctx, schema, post_payload, code_steps)
+    _say(f"  {schema}: no compile errors, no new invalid objects")
 
 
 def _capture_before_invalids(ctx: RunContext, schema: str) -> None:
@@ -399,10 +459,7 @@ def _apply_one_schema(ctx: RunContext, schema: str) -> None:
         marker = f"RELEASE_STEP_END:{sstep.rel_file}"
         if marker not in output_lines:
             raise ReleaseError(f"Apply missing step completion marker {marker} for {schema}")
-    post_payload = _extract_framed_json(output, "POST_APPLY")
-    _say(f"  Checking {schema}: compile errors and new invalid objects")
-    _check_post_apply(ctx, schema, post_payload, schema_code_steps)
-    _say(f"  {schema}: no compile errors, no new invalid objects")
+    _recompile_and_check(ctx, schema, _extract_framed_json(output, "POST_APPLY"), schema_code_steps)
 
 
 def _apply_schema_batches(ctx: RunContext, apply_schemas: list[str]) -> None:
@@ -457,25 +514,7 @@ def _apply_schema_batches(ctx: RunContext, apply_schemas: list[str]) -> None:
     check_steps = [s for s in ctx.pre.bundle_steps if s.superseded_by is None] if ctx.resume else ctx.steps
     for schema in apply_schemas:
         schema_code_steps = [s for s in check_steps if s.schema == schema and s.section == "code"]
-        driver_sql = _render_post_apply_driver(
-            ctx.targets[schema],
-            schema_code_steps,
-            confirm_target=ctx.confirm_target,
-            preflight_con_name=ctx.identities[schema].get("con_name"),
-        )
-        output = _run_driver(
-            ctx.runner,
-            ctx.targets[schema],
-            ctx.tmp_path / f"post-apply-{schema}",
-            "release-post-apply.sql",
-            driver_sql,
-            phase="postconditions",
-            environ=ctx.values,
-        )
-        post_payload = _extract_framed_json(output, "POST_APPLY")
-        _say(f"  Checking {schema}: compile errors and new invalid objects")
-        _check_post_apply(ctx, schema, post_payload, schema_code_steps)
-        _say(f"  {schema}: no compile errors, no new invalid objects")
+        _recompile_and_check(ctx, schema, _read_post_apply(ctx, schema, schema_code_steps, "post-apply"), schema_code_steps)
 
 
 def _phase_apply(ctx: RunContext) -> None:
@@ -705,6 +744,9 @@ def _write_run_report(ctx: RunContext) -> None:
             f"`USER={ident['session_user']}`, before_invalid={len(ctx.before_invalids.get(schema, ()))}, "
             f"after_invalid={len(ctx.after_invalids.get(schema, ()))}, new_invalid={len(ctx.new_invalids.get(schema, ()))}"
         )
+    for schema, items in ctx.recompiled.items():
+        if items:
+            report_lines.append(f"- `{schema}` recompiled after apply: " + ", ".join(f"`{t} {n}`" for t, n in items))
     if ctx.warnings_by_schema:
         report_lines.extend([
             "",
