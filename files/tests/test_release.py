@@ -3074,6 +3074,44 @@ class ReleaseBundleTests(unittest.TestCase):
         code, _, err = self._stage("resume-mixed", "--resume")
         self.assertEqual(code, 0, err)
 
+    def test_resume_of_an_older_record_compares_names_without_letter_case(self) -> None:
+        # ASHARIF 2026-12-23: older records hold the baseline in upper case and carry no beforeInvalidsNames marker
+        bundle = self._make_two_ddl_bundle("resume-old")
+        partial_file = bundle / "state" / "staging.partial.json"
+        invalids = [{"objectType": "VIEW", "objectName": "my_view"}]
+        state = self._read_state()
+        state["envs"]["staging"].update(beforeInvalids=invalids, afterInvalids=invalids)
+        self._write_state(state)
+        self._fail_at("01-ddl/002-add-note.sql")
+        self.assertEqual(self._stage("resume-old")[0], 1)
+        partial = json.loads(partial_file.read_text(encoding="utf-8"))
+        self.assertEqual(partial.pop("beforeInvalidsNames"), "exact")
+        partial["beforeInvalids"]["APP_CODE"] = [["VIEW", "MY_VIEW"]]
+        partial_file.write_text(json.dumps(partial), encoding="utf-8")
+        # An object that was not in the old baseline is still refused.
+        self._fail_at(None)
+        state = self._read_state()
+        state["envs"]["staging"]["afterInvalids"] = [*invalids, {"objectType": "VIEW", "objectName": "other_view"}]
+        state["calls"] = []
+        self._write_state(state)
+        code, _, err = self._stage("resume-old", "--resume")
+        self.assertEqual(code, 1)
+        self.assertIn("VIEW other_view", err)
+        self.assertNotIn("my_view", err)
+        recompiles = [c["driver"] for c in self._read_state()["calls"] if c["driverName"] == "release-recompile.sql"]
+        self.assertEqual(len(recompiles), 1)
+        self.assertNotIn("my_view", recompiles[0])
+        # The record that failed resume wrote must not mark the upper-case names as exact.
+        again = json.loads(partial_file.read_text(encoding="utf-8"))
+        self.assertNotEqual(again["commit"] + again["error"], partial["commit"] + partial["error"])
+        self.assertEqual(again["beforeInvalids"]["APP_CODE"], [["VIEW", "MY_VIEW"]])
+        self.assertNotIn("beforeInvalidsNames", again)
+        state = self._read_state()
+        state["envs"]["staging"]["afterInvalids"] = invalids
+        self._write_state(state)
+        code, _, err = self._stage("resume-old", "--resume")
+        self.assertEqual(code, 0, err)
+
     def test_interrupt_after_ddl_writes_the_resume_record(self) -> None:
         bundle = self._make_two_ddl_bundle("ctrlc-rel")
         with self._interrupt_driver("release-verify.sql"):

@@ -15,7 +15,9 @@ from itertools import groupby
 from pathlib import Path
 from typing import Any
 
-from .release_state import build_partial, clear_partial, recorded_execution_plan, write_partial
+from .release_state import (
+    build_partial, clear_partial, partial_has_exact_invalid_names, recorded_execution_plan, write_partial,
+)
 from .release_base import (
     BundleStep, INTERRUPTED_MESSAGE, PreflightResult, ReleaseError, ReleaseUsageError, _acquire_release_lock,
     _parse_bundle_slug, _read_json_object, _safe_bundle_dir, _unique_run_id, _utc_now, _write_json_lf,
@@ -283,6 +285,21 @@ def _phase_backup(ctx: RunContext) -> None:
         ctx.timings["backup"] = round(time.monotonic() - t1, 3)
 
 
+def _baseline_names_are_exact(ctx: RunContext) -> bool:
+    """False when the baseline came from an older partial record, which holds the names in upper case."""
+    return not ctx.pre.resume_baseline or partial_has_exact_invalid_names(ctx.pre.partial or {})
+
+
+def _new_invalid_objects(ctx: RunContext, schema: str, after: set[tuple[str, str]]) -> list[tuple[str, str]]:
+    """The objects invalid now that were not invalid before the run."""
+    before = ctx.before_invalids[schema]
+    if _baseline_names_are_exact(ctx):
+        return sorted(after - before)
+    # ASHARIF 2026-12-23: an older record cannot tell "my_view" from MY_VIEW, so it is compared without letter case.
+    folded = {(obj_type, name.upper()) for obj_type, name in before}
+    return sorted(item for item in after if (item[0], item[1].upper()) not in folded)
+
+
 def _describe_new_invalid(item: tuple[str, str], failed: Mapping[tuple[str, str], str]) -> str:
     """Describe one new invalid object: TYPE NAME, tagged when the recompile tried it and it stayed invalid."""
     text = f"{item[0]} {item[1]}"
@@ -306,9 +323,8 @@ def _check_post_apply(ctx: RunContext, schema: str, post_payload: Mapping[str, A
     if code_warnings:
         ctx.warnings_by_schema[schema] = list(code_warnings)
 
-    before_set = ctx.before_invalids[schema]
     after_set = _invalid_set(post_payload.get("invalids") or [])
-    delta = sorted(after_set - before_set)
+    delta = _new_invalid_objects(ctx, schema, after_set)
     ctx.after_invalids[schema] = after_set
     ctx.new_invalids[schema] = delta
     if delta:
@@ -378,7 +394,7 @@ def _recompile_and_check(
     """
     _say(f"  Checking {schema}: compile errors and new invalid objects")
     after_set = _invalid_set(post_payload.get("invalids") or [])
-    stale = sorted(after_set - ctx.before_invalids[schema])
+    stale = _new_invalid_objects(ctx, schema, after_set)
     # ASHARIF 2026-12-23: the figures are set before the recompile session, so a failure in it does not report 0
     ctx.after_invalids[schema] = after_set
     ctx.new_invalids[schema] = stale
@@ -705,6 +721,7 @@ def _write_partial_record(ctx: RunContext, error: str) -> None:
             identities=ctx.identities,
             before_invalids=ctx.before_invalids,
             execution_plan=plan,
+            exact_invalid_names=_baseline_names_are_exact(ctx),
         )
         if partial["steps"]:
             try:
