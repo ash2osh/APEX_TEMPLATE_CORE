@@ -10,7 +10,7 @@ import os
 import re
 import sys
 import tempfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +22,7 @@ from .release_base import (
     _utc_now, _validate_schema_name, _validate_slug, _write_json_lf,
 )
 from .release_source import compute_source_sha256
+from .release_fields import environment_problem, parse_accepts_changes, parse_environments, parse_features
 from .release_manifest import _load_and_validate_manifest, _load_env, _resolve_schema_target
 from .release_session import _default_code_filename, _fetch_schema_objects, _format_collected_sql, _source_text_for_hash
 from .release_gate import (
@@ -30,7 +31,23 @@ from .release_gate import (
 )
 
 
-def cmd_list(repo_root: Path, fmt: str) -> int:
+def _folder_fields(data: Mapping[str, Any]) -> dict[str, Any]:
+    """The folder fields for `release list`; a malformed one shows its default (the label says what is wrong)."""
+    fields: dict[str, Any] = {}
+    for key, parse, default in (
+        ("features", parse_features, []),
+        ("environments", parse_environments, list(ENVIRONMENTS)),
+        ("acceptsChanges", parse_accepts_changes, True),
+    ):
+        try:
+            fields[key] = parse(data)
+        except ReleaseError:
+            fields[key] = default
+    return fields
+
+
+def _release_folders(repo_root: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """(not deployed, deployed) rows of every folder under releases/, read offline."""
     releases_dir = repo_root / "releases"
     drafts: list[dict[str, Any]] = []
     deployed: list[dict[str, Any]] = []
@@ -57,6 +74,7 @@ def cmd_list(repo_root: Path, fmt: str) -> int:
                     "verify": len(data.get("verify") or []),
                     "apps": len(data.get("apps") or []),
                 },
+                **_folder_fields(data),
             }
             # ASHARIF 2026-11-25: effective status from the files and state/staging.json
             try:
@@ -79,25 +97,52 @@ def cmd_list(repo_root: Path, fmt: str) -> int:
                 deployed.append(entry)
             else:
                 drafts.append(entry)
+    return drafts, deployed
+
+
+def _open_folders(drafts: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    return [item for item in drafts if item["acceptsChanges"]]
+
+
+def _folder_detail_lines(item: Mapping[str, Any]) -> list[str]:
+    features = "; ".join(item["features"])
+    if not features:
+        features = "-" if item["status"] == "deployed" else 'WARNING: no "features" in release.json; add a short text for each'
+    return [f"       features: {features}", f"       environments: {', '.join(item['environments'])}"]
+
+
+def _open_folder_lines(items: Sequence[Mapping[str, Any]]) -> list[str]:
+    lines = ["Open draft releases:"]
+    for index, item in enumerate(items, start=1):
+        schemas = ", ".join(item["schemas"]) if item["schemas"] else "-"
+        counts = item["counts"]
+        lines.append(
+            f"  {index}- {item['slug']} [{item['label']}] (schemas: {schemas}; "
+            f"ddl={counts['ddl']}, code={counts['code']}, ords={counts['ords']}, verify={counts['verify']}, apps={counts['apps']})"
+        )
+        lines.extend(_folder_detail_lines(item))
+    return lines if items else [*lines, "  (none)"]
+
+
+def cmd_list(repo_root: Path, fmt: str) -> int:
+    drafts, deployed = _release_folders(repo_root)
     if fmt == "json":
         print(json.dumps({"schemaVersion": SCHEMA_VERSION, "draft": drafts, "deployed": deployed}, indent=2))
         return 0
-    print("Open draft releases:")
-    if drafts:
-        for index, item in enumerate(drafts, start=1):
-            schemas = ", ".join(item["schemas"]) if item["schemas"] else "-"
-            counts = item["counts"]
-            print(
-                f"  {index}- {item['slug']} [{item['label']}] (schemas: {schemas}; "
-                f"ddl={counts['ddl']}, code={counts['code']}, ords={counts['ords']}, verify={counts['verify']}, apps={counts['apps']})"
-            )
-    else:
+    print("\n".join(_open_folder_lines(_open_folders(drafts))))
+    # A closed folder can still be checked and run; it only takes no new code. A deployed one is locked anyway.
+    closed = [item for item in [*drafts, *deployed] if not item["acceptsChanges"]]
+    print("Closed, do not add code:")
+    for item in closed:
+        print("\n".join([f"  - {item['slug']} [{item['label']}]", *_folder_detail_lines(item)]))
+    if not closed:
         print("  (none)")
     print("Deployed (locked) releases:")
-    if deployed:
-        for item in deployed:
-            print(f"  - {item['slug']} (deployedAt={item['deployedAt'] or '-'}, target={item['deployedTarget'] or '-'})")
-    else:
+    locked = [item for item in deployed if item["acceptsChanges"]]
+    for item in locked:
+        print(f"  - {item['slug']} (deployedAt={item['deployedAt'] or '-'}, target={item['deployedTarget'] or '-'})")
+        print("\n".join(_folder_detail_lines(item)))
+    if not locked:
         print("  (none)")
     return 0
 
@@ -228,8 +273,38 @@ _REPORT_HEADER_RE = re.compile(r"(?m)^# Release Report: (\S+) \((\w+)\)[ \t]*$")
 _REPORT_IDENTITY_RE = re.compile(r"(?m)^- `([^`]+)`: `DB_UNIQUE_NAME=([^`]*)`, `CON_NAME=([^`]*)`, `USER=([^`]*)`")
 
 
-def cmd_new(repo_root: Path, raw_slug: str) -> int:
+def _new_folder_fields(features: Sequence[str], environments: str | None) -> dict[str, Any]:
+    if not features or any(not item.strip() for item in features):
+        raise ReleaseUsageError('release new needs --feature "<text>" (repeat it for each feature the folder holds)')
+    names = [item.strip() for item in (environments or "").split(",") if item.strip()]
+    if not names or any(name not in ENVIRONMENTS for name in names):
+        raise ReleaseUsageError(
+            "release new needs --environments with a comma list of " + ", ".join(ENVIRONMENTS)
+            + " (for example --environments dev,staging,prod)"
+        )
+    fields = {"features": list(features), "environments": names}
+    problem = environment_problem("the new folder", fields, "prod") if "prod" in names else None
+    if problem is not None:
+        raise ReleaseUsageError(problem)
+    return {"features": parse_features(fields), "environments": parse_environments(fields)}
+
+
+def cmd_new(
+    repo_root: Path,
+    raw_slug: str,
+    *,
+    features: Sequence[str] = (),
+    environments: str | None = None,
+    developer_chose_new: bool = False,
+) -> int:
     slug = _validate_slug(raw_slug)
+    if not developer_chose_new:
+        print("\n".join(_open_folder_lines(_open_folders(_release_folders(repo_root)[0]))))
+        raise ReleaseError(
+            f"releases/{slug} was not created: ask the developer which folder to use. Show the numbered list above and "
+            "wait for the number; add --developer-chose-new only when the developer chose a new folder"
+        )
+    folder_fields = _new_folder_fields(features, environments)
     bundle_dir = _safe_bundle_dir(repo_root, slug)
     if bundle_dir.exists():
         raise ReleaseError(f"release bundle already exists: releases/{slug}")
@@ -241,6 +316,9 @@ def cmd_new(repo_root: Path, raw_slug: str) -> int:
         "slug": slug,
         "status": "draft",
         "createdAt": _utc_now(),
+        **folder_fields,
+        "acceptsChanges": True,
+        "needs": [],
         "schemas": [],
         "ddl": [],
         "code": [],
@@ -275,6 +353,13 @@ def cmd_collect(
     manifest = _read_json_object(manifest_path, f"releases/{slug}/release.json")
     if manifest.get("status") == "deployed":
         raise ReleaseError(f"release bundle '{slug}' is deployed and locked")
+    if not parse_accepts_changes(manifest):
+        raise ReleaseError(
+            f"releases/{slug} does not accept changes (acceptsChanges is false in release.json): ask the developer which "
+            "open folder to use (scripts/team.sh release list)"
+        )
+    if not parse_features(manifest):
+        print(f'WARNING: releases/{slug}/release.json has no "features": add a short text for each', file=sys.stderr)
 
     schema = _validate_schema_name(schema_arg)
     object_type, object_name = _normalize_object_spec(object_spec)

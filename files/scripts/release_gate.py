@@ -18,6 +18,7 @@ from .release_state import StateError, app_dir_conflict, app_source_sha256, load
 from .release_base import (
     BundleStep, ReleaseError, ReleaseUsageError, SCHEMA_VERSION, _extract_ddl_candidate_objects, _validate_slug,
 )
+from .release_fields import environment_problem, parse_environments
 from .release_manifest import _find_explicit_create_owners, _load_and_validate_manifest, _step_text
 
 
@@ -84,6 +85,7 @@ class BundleGate:
     failures: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     duplicate_notes: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
 
 class _GateRefused(ReleaseError):
@@ -175,6 +177,47 @@ def _linked(a: BundleStep, a_bundle: str, b: BundleStep, b_bundle: str) -> bool:
     )
 
 
+def _blocked_supersede_chain(
+    step: BundleStep,
+    slug: str,
+    env: str,
+    loaded: Mapping[str, tuple[dict[str, Any], list[BundleStep]]],
+    unreadable: Mapping[str, str],
+) -> str | None:
+    """Why skipping this superseded step would leave the environment without the object, or None.
+
+    supersededBy has no environment of its own. The whole chain of links is followed: when a bundle in it may not run
+    on `env`, or the chain leads nowhere, skipping the step here would mean that nothing installs the object.
+    """
+    if step.superseded_by is None:
+        return None
+    mine = f"releases/{slug}/{step.rel_file}"
+    seen = {(slug, step.rel_file)}
+    link: tuple[str, str] | None = step.superseded_by
+    while link is not None:
+        bundle, rel = link
+        newer_file = f"releases/{bundle}/{rel}"
+        if link in seen:
+            return f"{mine} is superseded in a circle through {newer_file}, so no bundle would install it"
+        seen.add(link)
+        entry = _code_entry(loaded, bundle, rel)
+        if entry is None:
+            if link == step.superseded_by:
+                return None  # the link check of this bundle reports it
+            reason = f"releases/{bundle}/release.json is unreadable" if bundle in unreadable else f"{newer_file} does not exist"
+            return f"{mine} is superseded through a chain of links that is broken: {reason}"
+        allowed = parse_environments(loaded[bundle][0])
+        if env not in allowed:
+            return (
+                f"{mine} is superseded by {newer_file}, but {bundle} may not run on {env} (environments: "
+                f"{', '.join(allowed)}), so nothing would install {step.schema}.{step.object_name} ({step.object_type}) "
+                f'there. Add "{env}" to environments in releases/{bundle}/release.json, or remove the '
+                "supersedes/supersededBy links so that this bundle installs its own copy"
+            )
+        link = entry.superseded_by
+    return None
+
+
 def _read_order_file(path: Path) -> list[str]:
     """Slugs of releases/ORDER.txt in file order (blank lines and # comments ignored)."""
     if path.is_symlink():
@@ -207,6 +250,10 @@ def _bundle_gate(
 ) -> BundleGate:
     """Offline checks for one bundle: supersedes links both ways, duplicate objects, order gate and ORDER.txt."""
     gate = BundleGate()
+    problem = environment_problem(slug, manifest, env)
+    if problem is not None:
+        gate.failures.append(problem)
+        return gate
     others, unreadable = _load_other_bundles(repo_root, slug)
     loaded: dict[str, tuple[dict[str, Any], list[BundleStep]]] = {slug: (dict(manifest), list(steps)), **others}
     for name, reason in sorted(unreadable.items()):
@@ -262,6 +309,12 @@ def _bundle_gate(
                     f"{label}, but that entry's supersedes does not name {slug}/{step.rel_file}; "
                     f'add "supersedes": [{{"bundle": "{slug}", "file": "{step.rel_file}"}}] to it'
                 )
+
+    # 2b. supersededBy applies on every environment, so every bundle in the chain must be allowed on this one
+    for step in steps:
+        blocked = _blocked_supersede_chain(step, slug, env, loaded, unreadable)
+        if blocked is not None:
+            gate.failures.append(blocked)
 
     # 3. supersedes in other bundles that name an entry of this bundle (this entry is the older one)
     for other_name, (_other_manifest, other_steps) in others.items():
@@ -419,9 +472,10 @@ def _bundle_gate(
             gate.failures.append(f"{dep} must run on {env} before {slug} (after in release.json); {exc}")
             continue
         if recorded is None:
+            dep_problem = environment_problem(dep, others[dep][0], env)
             gate.failures.append(
                 f"{dep} must run on {env} before {slug} (after in release.json); "
-                f"releases/{dep}/state/{env}.json not found"
+                + (f"but {dep_problem}" if dep_problem else f"releases/{dep}/state/{env}.json not found")
             )
 
     # 6. releases/ORDER.txt, when it exists, must list this bundle after its dependencies
@@ -556,8 +610,13 @@ def cmd_order(repo_root: Path, *, env: str | None, write: bool, fmt: str) -> int
     order = _topological_order(deps, {name: index for index, name in enumerate(listed_names)})
 
     rows: list[dict[str, Any]] = []
+    may_not_run: list[str] = []
     for name in order:
-        manifest = loaded[name][0]
+        manifest, steps = loaded[name]
+        environments = parse_environments(manifest)
+        if env is not None and env not in environments:
+            may_not_run.append(name)
+            continue
         if env is None:
             needs_run = manifest.get("status") != "deployed"
         elif env == "prod":
@@ -565,9 +624,18 @@ def cmd_order(repo_root: Path, *, env: str | None, write: bool, fmt: str) -> int
         else:
             needs_run = _load_env_state(releases_dir / name, name, env) is None
         status = manifest.get("status")
-        if status != "deployed" and _bundle_is_closed(manifest, loaded[name][1]):
-            status, needs_run = "closed", False  # every step superseded: nothing left to run
-        rows.append({"slug": name, "status": status, "dependsOn": deps[name], "needsRun": needs_run})
+        if status != "deployed" and _bundle_is_closed(manifest, steps):
+            blocked = [
+                text for step in steps
+                if env is not None and (text := _blocked_supersede_chain(step, name, env, loaded, unreadable))
+            ]
+            for text in blocked:
+                print(f"NOTE: {text}", file=sys.stderr)
+            if not blocked:
+                status, needs_run = "closed", False  # every step superseded: nothing left to run
+        rows.append({
+            "slug": name, "status": status, "dependsOn": deps[name], "environments": environments, "needsRun": needs_run,
+        })
     shown = [row for row in rows if row["needsRun"]]
 
     changes: list[str] = []
@@ -600,6 +668,7 @@ def cmd_order(repo_root: Path, *, env: str | None, write: bool, fmt: str) -> int
             "schemaVersion": SCHEMA_VERSION,
             "env": env,
             "order": [{"number": i, **row} for i, row in enumerate(shown, start=1)],
+            "mayNotRun": may_not_run,
             "written": write,
             "changes": changes,
         }, indent=2))
@@ -611,6 +680,8 @@ def cmd_order(repo_root: Path, *, env: str | None, write: bool, fmt: str) -> int
     for number, row in enumerate(shown, start=1):
         depends = ", ".join(row["dependsOn"]) or "-"
         print(f"  {number}- {row['slug']} [{row['status']}] (depends on: {depends})")
+    if may_not_run:
+        print(f"  left out, may not run on {env}: {', '.join(may_not_run)}")
     if write:
         print(f"releases/{ORDER_FILE} written with {len(order)} bundle(s)")
         for change in changes:

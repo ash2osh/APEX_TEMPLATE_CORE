@@ -805,6 +805,14 @@ def _function_hits(
     return "\nUNION ".join(parts)
 
 
+def function_hits_query(prepared_query: str) -> str | None:
+    """A query (column N) returning the names in a prepared query that resolve to a function, or None without names."""
+    tokens = _scan(prepared_query, limit=None)[0]
+    names = _unqualified_names(tokens)
+    pairs, triples = _qualified_names(tokens)
+    return _function_hits(names, pairs, triples) if names or pairs else None
+
+
 def _function_name_lines(tokens: Sequence[_Token], marker: str) -> list[str]:
     """Driver statements that print the names resolving to a function, then fail if there are any.
 

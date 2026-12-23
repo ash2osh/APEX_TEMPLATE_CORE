@@ -1,0 +1,314 @@
+"""The `needs` of a release bundle: what must already exist on the target, tested read-only before any write.
+
+Part of `scripts.release`, which re-exports every name here.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from .db_targets import Target, TargetResolutionError, resolve_target
+from .read_only_query import function_hits_query
+from .release_base import (
+    BundleStep, ReleaseError, _DDL_IDENT_PART, _DDL_QUALIFIED_IDENT, _SQL_COMMENT_RE, _clean_ddl_ident,
+    _extract_ddl_created_objects, _split_ddl_schema_obj, _sql_literal,
+)
+from .release_fields import Need
+from .release_manifest import _step_text
+from .release_session import (
+    _extract_framed_json, _fetch_schema_objects, _plsql_emit_clob_lines, _plsql_identity_lines, _run_driver,
+    _verify_live_identity,
+)
+from .sqlcl_session import driver_epilogue
+
+_DROP_RE = re.compile(r"(?i)\bDROP\s+(?:TABLE|PACKAGE)\b")
+_ADD_COLUMN_RE = re.compile(rf"(?is)\bALTER\s+TABLE\s+{_DDL_QUALIFIED_IDENT}\s+ADD\b\s*([^;]*)")
+_RENAME_COLUMN_RE = re.compile(
+    rf"(?is)\bALTER\s+TABLE\s+{_DDL_QUALIFIED_IDENT}\s+RENAME\s+COLUMN\s+{_DDL_IDENT_PART}\s+TO\s+({_DDL_IDENT_PART})"
+)
+_NOT_A_COLUMN = {"CONSTRAINT", "PRIMARY", "UNIQUE", "FOREIGN", "CHECK", "SUPPLEMENTAL", "PARTITION", "SUBPARTITION", "PERIOD"}
+_RELATION_TYPES = ("TABLE", "VIEW", "MATERIALIZED VIEW")
+
+
+# --- Offline rules ------------------------------------------------------------
+
+
+def _added_column_names(body: str) -> list[str]:
+    """Column names in the text after ALTER TABLE ... ADD: one definition, or a list in parentheses."""
+    parts = [body]
+    if body.startswith("("):
+        parts, depth, start = [], 0, 1
+        for index, char in enumerate(body):
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+            if (char == "," and depth == 1) or (char == ")" and depth == 0):
+                parts.append(body[start:index])
+                start = index + 1
+            if depth == 0:
+                break
+    names: list[str] = []
+    for part in parts:
+        match = re.match(rf"\s*({_DDL_IDENT_PART})", part)
+        name = _clean_ddl_ident(match.group(1)) if match else None
+        if name is not None and name not in _NOT_A_COLUMN:
+            names.append(name)
+    return names
+
+
+def _bundle_installs(
+    steps: Sequence[BundleStep], step_texts: Mapping[str, str] | None
+) -> tuple[dict[tuple[str, str, str], str], dict[tuple[str, str, str], str]]:
+    """Objects (schema, type, name) and columns (schema, table, column) this bundle creates, with the file."""
+    objects: dict[tuple[str, str, str], str] = {}
+    columns: dict[tuple[str, str, str], str] = {}
+    for step in steps:
+        if step.section == "verify":
+            continue
+        if step.object_type and step.object_name:
+            objects.setdefault((step.schema, step.object_type, step.object_name), step.rel_file)
+        if step.section == "code":
+            continue
+        text = _step_text(step, step_texts)
+        for key in _extract_ddl_created_objects(text, step.schema):
+            objects.setdefault(key, step.rel_file)
+        cleaned = _SQL_COMMENT_RE.sub(" ", text)
+        found = [(match, _added_column_names(match.group(3))) for match in _ADD_COLUMN_RE.finditer(cleaned)]
+        found += [(match, [_clean_ddl_ident(match.group(3)) or ""]) for match in _RENAME_COLUMN_RE.finditer(cleaned)]
+        for match, names in found:
+            table = _split_ddl_schema_obj(match.group(1), match.group(2), step.schema)
+            if table is not None:
+                for name in names:
+                    columns.setdefault((*table, name), step.rel_file)
+    return objects, columns
+
+
+def _self_installed_needs(
+    needs: Sequence[Need], steps: Sequence[BundleStep], step_texts: Mapping[str, str] | None
+) -> list[str]:
+    """One refusal for each need that names something the bundle's own steps install."""
+    if not needs:
+        return []
+    objects, columns = _bundle_installs(steps, step_texts)
+    failures: list[str] = []
+    for index, need in enumerate(needs):
+        candidates: list[str | None] = []
+        if need.kind == "object":
+            candidates = [objects.get((need.schema, *need.names))]
+        elif need.kind == "routine":
+            candidates = [objects.get((need.schema, "PACKAGE", need.names[0]))]
+        elif need.kind == "column":
+            candidates = [columns.get((need.schema, *need.names))]
+            candidates += [objects.get((need.schema, relation, need.names[0])) for relation in _RELATION_TYPES]
+        file = next((item for item in candidates if item is not None), None)
+        if file is not None:
+            failures.append(
+                f"needs[{index}] lists {need.label}, which this bundle installs itself ({file}); needs is only for what "
+                "must exist before the run, so remove the entry"
+            )
+    return failures
+
+
+def _drop_warning(
+    needs: Sequence[Need], steps: Sequence[BundleStep], step_texts: Mapping[str, str] | None
+) -> list[str]:
+    if needs:
+        return []
+    files = [
+        step.rel_file for step in steps
+        if step.section in {"ddl", "ords"} and _DROP_RE.search(_SQL_COMMENT_RE.sub(" ", _step_text(step, step_texts)))
+    ]
+    if not files:
+        return []
+    verb = "drops" if len(files) == 1 else "drop"
+    return [
+        f'{", ".join(files)} {verb} a table or package, but release.json has no "needs": list what must already exist '
+        "on the target, so the run refuses before it drops anything"
+    ]
+
+
+# --- The read-only test on the target -----------------------------------------
+
+
+def _need_target(values: Mapping[str, str], env: str, need: Need, targets: Mapping[str, Target]) -> Target | None:
+    """The target whose login owns or acts as the need's schema, or None when no profile lists that schema."""
+    if need.schema in targets:
+        return targets[need.schema]
+    for operation in ("migration", "read"):
+        try:
+            return resolve_target(values, env, operation, schema=need.schema)
+        except TargetResolutionError:
+            continue
+    return None
+
+
+def _count_lines(source: str, conditions: Sequence[tuple[str, str]]) -> list[str]:
+    where = " AND ".join(f"{column} = {_sql_literal(value)}" for column, value in conditions)
+    return [
+        f"  SELECT COUNT(*) INTO l_count FROM {source}",
+        f"   WHERE {where};",
+        "  l_item.put('found', l_count > 0);",
+    ]
+
+
+def _query_lines(sql: str) -> list[str]:
+    """Run one validated query; a query that fails counts as missing, so the other needs are still tested."""
+    run = [f"      l_sql := l_sql || {_sql_literal(sql[start:start + 1000])};" for start in range(0, len(sql), 1000)]
+    run += [
+        "      EXECUTE IMMEDIATE 'SELECT COUNT(*) FROM (' || l_sql || ') WHERE ROWNUM = 1' INTO l_count;",
+        "      l_item.put('found', l_count > 0);",
+    ]
+    hits = function_hits_query(sql)
+    lines = ["  BEGIN", "    l_sql := NULL;", "    l_names := NULL;"]
+    if hits:
+        lines += [
+            "    FOR r IN (SELECT n FROM (", hits, "    )) LOOP",
+            "      l_names := SUBSTR(l_names || ' ' || r.n, 1, 1000);",
+            "    END LOOP;",
+        ]
+    return lines + [
+        "    IF l_names IS NOT NULL THEN",
+        "      l_item.put('found', FALSE);",
+        "      l_item.put('error', 'the query names a database function:' || l_names);",
+        "    ELSE",
+        *run,
+        "    END IF;",
+        "  EXCEPTION WHEN OTHERS THEN",
+        "    l_item.put('found', FALSE);",
+        "    l_item.put('error', SQLERRM);",
+        "  END;",
+    ]
+
+
+def _render_needs_driver(target: Target, items: Sequence[tuple[int, Need, str]]) -> str:
+    """A read-only driver that tests each (index, need, live owner) and prints one result for each."""
+    lines = [
+        "SET ECHO OFF",
+        "SET FEEDBACK OFF",
+        "SET HEADING OFF",
+        "SET VERIFY OFF",
+        "SET DEFINE OFF",
+        "SET SQLBLANKLINES ON",
+        "SET SERVEROUTPUT ON SIZE UNLIMITED",
+        "WHENEVER SQLERROR EXIT FAILURE ROLLBACK",
+        "WHENEVER OSERROR EXIT FAILURE ROLLBACK",
+    ]
+    if target.acts_as_other_schema:
+        lines.append(f"ALTER SESSION SET CURRENT_SCHEMA = {target.schema};")
+    lines += [
+        "ALTER SESSION DISABLE COMMIT IN PROCEDURE;",
+        "SET TRANSACTION READ ONLY;",
+        "DECLARE",
+        "  l_payload JSON_OBJECT_T := JSON_OBJECT_T();",
+        "  l_id      JSON_OBJECT_T := JSON_OBJECT_T();",
+        "  l_items   JSON_ARRAY_T  := JSON_ARRAY_T();",
+        "  l_item    JSON_OBJECT_T;",
+        "  l_count   NUMBER;",
+        "  l_sql     CLOB;",
+        "  l_names   VARCHAR2(1000);",
+        "  l_out     CLOB;",
+        "BEGIN",
+        "  DBMS_OUTPUT.ENABLE(NULL);",
+        *_plsql_identity_lines("l_id"),
+        "  l_payload.put('identity', l_id);",
+    ]
+    for index, need, owner in items:
+        lines += [
+            f"  -- RELEASE_NEED {index} {need.label}",
+            "  l_item := JSON_OBJECT_T();",
+            f"  l_item.put('index', {index});",
+        ]
+        if need.kind == "object":
+            lines += _count_lines("ALL_OBJECTS", (("owner", owner), ("object_type", need.names[0]), ("object_name", need.names[1])))
+        elif need.kind == "column":
+            lines += _count_lines("ALL_TAB_COLUMNS", (("owner", owner), ("table_name", need.names[0]), ("column_name", need.names[1])))
+        elif need.kind == "routine":
+            lines += _count_lines("ALL_PROCEDURES", (
+                ("owner", owner), ("object_type", "PACKAGE"), ("object_name", need.names[0]), ("procedure_name", need.names[1]),
+            ))
+        else:
+            lines += _query_lines(need.sql)
+        lines.append("  l_items.append(l_item);")
+    lines += [
+        "  l_payload.put('needs', l_items);",
+        "  l_out := l_payload.to_clob();",
+        *_plsql_emit_clob_lines("l_out", "NEEDS"),
+        "END;",
+        "/",
+        "ALTER SESSION ENABLE COMMIT IN PROCEDURE;",
+        driver_epilogue(False),
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _need_failure(need: Need, env: str, result: Mapping[str, Any], login: str) -> str:
+    error = " ".join(str(result.get("error") or "").split())
+    if need.kind == "query":
+        reason = f"the query failed on {env}: {error}" if error else f"the query returned no row on {env}"
+        return f"needs: {need.label.removeprefix('query ')} ({reason})"
+    return f"needs: {need.label} does not exist on {env}, or {login} cannot see it"
+
+
+def _test_needs(
+    needs: Sequence[Need],
+    *,
+    env: str,
+    values: Mapping[str, str],
+    targets: Mapping[str, Target],
+    identities: Mapping[str, Mapping[str, str]],
+    confirm_target: str | None,
+    runner: Callable,
+    work_dir: Path,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Test every need in one read-only session per login; returns the results and one failure per missing item."""
+    fallback = next(iter(targets.values()), None)
+    grouped: dict[Target, list[tuple[int, Need, str]]] = {}
+    for index, need in enumerate(needs):
+        own = _need_target(values, env, need, targets)
+        target = own or fallback
+        if target is None:
+            raise ReleaseError(f"needs[{index}]: no {env} connection is configured for schema {need.schema}")
+        grouped.setdefault(target, []).append((index, need, own.schema if own else need.schema))
+
+    known = {(ident["db_unique_name"].upper(), ident["con_name"].upper()) for ident in identities.values()}
+    results: dict[int, Mapping[str, Any]] = {}
+    logins: dict[int, str] = {}
+    for number, (target, items) in enumerate(grouped.items(), start=1):
+        run_dir = work_dir / f"needs-{number}"
+        if target not in targets.values():
+            # A schema the bundle does not touch: prove its login reaches the same database before running a query there.
+            identity, _objects = _fetch_schema_objects(runner, target, run_dir / "identity", [], environ=values)
+            where = (identity["db_unique_name"].upper(), identity["con_name"].upper())
+            if (known and where not in known) or (
+                confirm_target is not None and where[0] != confirm_target.strip().upper()
+            ):
+                raise ReleaseError(
+                    f"needs: the {env} login for schema {target.schema} reaches database {identity['db_unique_name']} "
+                    f"(CON_NAME={identity['con_name']}), not the database of this release"
+                )
+        output = _run_driver(
+            runner, target, run_dir, "release-needs.sql", _render_needs_driver(target, items), phase="inventory", environ=values
+        )
+        payload = _extract_framed_json(output, "NEEDS")
+        _verify_live_identity(payload.get("identity") or {}, target)
+        for item in payload.get("needs") or []:
+            if isinstance(item, dict) and isinstance(item.get("index"), int):
+                results[item["index"]] = item
+        logins.update((index, target.expected_user) for index, _need, _owner in items)
+
+    report: list[dict[str, Any]] = []
+    failures: list[str] = []
+    for index, need in enumerate(needs):
+        result = results.get(index)
+        if result is None:
+            raise ReleaseError(f"needs[{index}]: the target returned no result for {need.label}")
+        found = result.get("found") is True
+        report.append({"need": need.label, "found": found})
+        if not found:
+            failures.append(_need_failure(need, env, result, logins[index]))
+    return report, failures
