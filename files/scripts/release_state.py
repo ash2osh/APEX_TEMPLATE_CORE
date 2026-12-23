@@ -395,6 +395,7 @@ def build_partial(
     identities: Mapping[str, Mapping[str, Any]] | None = None,
     before_invalids: Mapping[str, set[tuple[str, str]]] | None = None,
     execution_plan: list[dict[str, str]] | None = None,
+    exact_invalid_names: bool = True,
 ) -> dict[str, Any]:
     """Partial record after a failed run: earlier finished steps that still match, plus this run's finished steps.
 
@@ -423,9 +424,18 @@ def build_partial(
         "error": error[:500],
         "identities": live,
         "beforeInvalids": {schema: sorted(objects) for schema, objects in (before_invalids or {}).items()},
+        **({"beforeInvalidsNames": EXACT_INVALID_NAMES} if exact_invalid_names else {}),
         **({"executionPlan": execution_plan} if execution_plan is not None else {}),
         "steps": steps,
     }
+
+
+# ASHARIF 2026-12-23: marks a baseline whose names keep their letter case; older records hold them in upper case.
+EXACT_INVALID_NAMES = "exact"
+
+
+def partial_has_exact_invalid_names(partial: Mapping[str, Any]) -> bool:
+    return partial.get("beforeInvalidsNames") == EXACT_INVALID_NAMES
 
 
 def partial_invalid_baseline(partial: Mapping[str, Any], schemas: Iterable[str]) -> dict[str, set[tuple[str, str]]]:

@@ -255,6 +255,14 @@ if "RELEASE_RECOMPILE_DONE" in driver:
     _check_identity_guards()
     # Objects named in recompileFixes become valid; every other invalid object stays invalid.
     fixes = env_state.get("recompileFixes", [])
+    if env_state.get("failRecompile"):
+        print("ORA-04021: timeout occurred while waiting to lock object")
+        sys.exit(1)
+    # recompileErrors: Oracle's error for a statement that fails, printed the way the driver prints it (index, message).
+    for match in re.finditer(r"recompile\((\d+), '(.*)'\);", driver):
+        for name, message in env_state.get("recompileErrors", {}).items():
+            if f'"{name}"' in match.group(2):
+                print(f"RELEASE_RECOMPILE_ERROR|{match.group(1)}|{message}")
     env_state["afterInvalids"] = [o for o in env_state.get("afterInvalids", []) if o["objectName"] not in fixes]
     Path(state_path).write_text(json.dumps(state), encoding="utf-8")
     print("RELEASE_RECOMPILE_DONE")
@@ -2926,13 +2934,100 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertIn("Compilation errors", err)
 
+    def test_run_names_only_the_object_types_it_tried_to_recompile(self) -> None:
+        # ASHARIF 2026-12-23: an XML SCHEMA the recompile cannot compile is neither "recompiled" nor "still invalid after a recompile"
+        self._make_two_ddl_bundle("untried-rel")
+        state = self._read_state()
+        state["envs"]["staging"].update(
+            beforeInvalids=[],
+            afterInvalids=[{"objectType": "PACKAGE BODY", "objectName": "CALLER_PKG"},
+                           {"objectType": "XML SCHEMA", "objectName": "S1"}],
+            recompileFixes=[])
+        state["calls"] = []
+        self._write_state(state)
+        code, out, err = self._stage("untried-rel")
+        self.assertEqual(code, 1, err)
+        self.assertIn("APP_CODE: PACKAGE BODY CALLER_PKG (still invalid after a recompile), XML SCHEMA S1", err)
+        self.assertIn("recompiling 1 object(s) this run made invalid: PACKAGE BODY CALLER_PKG", out)
+        calls = [c for c in self._read_state()["calls"] if c["driverName"] == "release-recompile.sql"]
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn('"S1"', calls[0]["driver"])
+
+    def test_recompile_failure_reports_oracles_reason_without_failing_the_session(self) -> None:
+        # ASHARIF 2026-12-23: Oracle's error is printed on a RELEASE_ line, so the runner does not read it as a SQLcl error
+        code, _, err, calls = self._run_with_stale(
+            "reason-rel", [], recompileErrors={"CALLER_PKG": "ORA-01031: insufficient privileges"})
+        self.assertEqual(code, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("PACKAGE BODY CALLER_PKG (still invalid after a recompile; Oracle: ORA-01031: insufficient privileges)", err)
+        self.assertNotIn("SQLcl reported", err)
+
+    def test_failed_recompile_session_still_reports_the_new_invalid_objects(self) -> None:
+        # ASHARIF 2026-12-23: the figures are filled before the recompile session starts, so its failure does not print 0
+        self._make_two_ddl_bundle("report-rel")
+        state = self._read_state()
+        state["envs"]["staging"].update(
+            beforeInvalids=[], afterInvalids=[{"objectType": "PACKAGE BODY", "objectName": "CALLER_PKG"}],
+            recompileFixes=["CALLER_PKG"], failRecompile=True)
+        state["calls"] = []
+        self._write_state(state)
+        code, out, err = self._stage("report-rel")
+        self.assertEqual(code, 1, err)
+        report = Path(re.search(r"Report:\s*(.+\.md)", out + err).group(1).strip()).read_text(encoding="utf-8")
+        self.assertIn("after_invalid=1, new_invalid=1", report)
+        self.assertNotIn("after_invalid=0, new_invalid=0", report)
+
     def test_recompile_driver_guards_the_target_and_quotes_names(self) -> None:
         target = release.Target("staging", "stage_conn", "APP_LOGIN", "APP_CODE", "staging")
         sql = release._render_recompile_driver(target, [("VIEW", "It's"), ("JOB", "J1")], confirm_target="STAGEDB_UNQ")
         self.assertLess(sql.index("-20901"), sql.index("ALTER VIEW"))
         self.assertIn("""'ALTER VIEW "APP_CODE"."It''s" COMPILE'""", sql)
+        self.assertIn("SET LINESIZE 32767", sql)
+        self.assertIn("l_report := (pass = 2);", sql)
+        self.assertIn("IF l_report THEN", sql)
         self.assertNotIn("J1", sql)
         self.assertEqual(release._render_recompile_driver(target, [("JOB", "J1")]), "")
+
+    def test_recompile_errors_parses_pipes_ignores_bad_indices_and_keeps_last(self) -> None:
+        from scripts.release_drivers import _recompile_errors
+
+        objects = [("VIEW", "my_view"), ("JOB", "J1"), ("PACKAGE BODY", "P1")]
+        output = "\n".join([
+            "RELEASE_RECOMPILE_ERROR|0|ORA-00001: a|b|c",
+            "RELEASE_RECOMPILE_ERROR|0|ORA-01031: insufficient privileges",
+            "RELEASE_RECOMPILE_ERROR|1|ORA-04021: timeout|waiting",
+            "RELEASE_RECOMPILE_ERROR|2|ORA-99999: out of range",
+            "RELEASE_RECOMPILE_ERROR|²|ORA-99999: non-ascii digit",
+            "RELEASE_RECOMPILE_ERROR|bad",
+            "OTHER_PREFIX|0|ORA-99999: wrong prefix",
+        ])
+        self.assertEqual(
+            _recompile_errors(output, objects),
+            {
+                ("VIEW", "my_view"): "ORA-01031: insufficient privileges",
+                ("PACKAGE BODY", "P1"): "ORA-04021: timeout|waiting",
+            },
+        )
+
+    def test_invalid_set_keeps_the_case_of_object_names(self) -> None:
+        # ASHARIF 2026-12-23: a quoted mixed-case name is a different object from its upper-case twin; only the type is folded
+        items = [{"objectType": "view", "objectName": "my_view"}, {"objectType": "VIEW", "objectName": "MY_VIEW"}]
+        self.assertEqual(release._invalid_set(items), {("VIEW", "my_view"), ("VIEW", "MY_VIEW")})
+
+    def test_run_recompiles_a_quoted_mixed_case_object_by_its_own_name(self) -> None:
+        # ASHARIF 2026-12-23: the recompile statement must name the object as ALL_OBJECTS spells it
+        self._make_two_ddl_bundle("mixed-rel")
+        state = self._read_state()
+        state["envs"]["staging"].update(
+            beforeInvalids=[], afterInvalids=[{"objectType": "VIEW", "objectName": "my_view"}], recompileFixes=["my_view"])
+        state["calls"] = []
+        self._write_state(state)
+        code, _, err = self._stage("mixed-rel")
+        self.assertEqual(code, 0, err)
+        calls = [c for c in self._read_state()["calls"] if c["driverName"] == "release-recompile.sql"]
+        self.assertEqual(len(calls), 1)
+        self.assertIn("""'ALTER VIEW "APP_CODE"."my_view" COMPILE'""", calls[0]["driver"])
+        self.assertNotIn('"MY_VIEW"', calls[0]["driver"])
 
     def test_resume_checks_original_invalids_even_without_remaining_sql(self) -> None:
         for remaining in (False, True):
@@ -2963,6 +3058,59 @@ class ReleaseBundleTests(unittest.TestCase):
                                      for call in self._read_state()["calls"]))
                 partial = json.loads((bundle / "state/staging.partial.json").read_text(encoding="utf-8"))
                 self.assertEqual(partial["beforeInvalids"]["APP_CODE"], [])
+
+    def test_resume_keeps_a_mixed_case_invalid_from_before_out_of_the_new_list(self) -> None:
+        # ASHARIF 2026-12-23: the partial record stores the baseline with the names' case, so a resume compares exactly
+        bundle = self._make_two_ddl_bundle("resume-mixed")
+        invalids = [{"objectType": "VIEW", "objectName": "my_view"}]
+        state = self._read_state()
+        state["envs"]["staging"].update(beforeInvalids=invalids, afterInvalids=invalids)
+        self._write_state(state)
+        self._fail_at("01-ddl/002-add-note.sql")
+        self.assertEqual(self._stage("resume-mixed")[0], 1)
+        partial = json.loads((bundle / "state" / "staging.partial.json").read_text(encoding="utf-8"))
+        self.assertEqual(partial["beforeInvalids"]["APP_CODE"], [["VIEW", "my_view"]])
+        self._fail_at(None)
+        code, _, err = self._stage("resume-mixed", "--resume")
+        self.assertEqual(code, 0, err)
+
+    def test_resume_of_an_older_record_compares_names_without_letter_case(self) -> None:
+        # ASHARIF 2026-12-23: older records hold the baseline in upper case and carry no beforeInvalidsNames marker
+        bundle = self._make_two_ddl_bundle("resume-old")
+        partial_file = bundle / "state" / "staging.partial.json"
+        invalids = [{"objectType": "VIEW", "objectName": "my_view"}]
+        state = self._read_state()
+        state["envs"]["staging"].update(beforeInvalids=invalids, afterInvalids=invalids)
+        self._write_state(state)
+        self._fail_at("01-ddl/002-add-note.sql")
+        self.assertEqual(self._stage("resume-old")[0], 1)
+        partial = json.loads(partial_file.read_text(encoding="utf-8"))
+        self.assertEqual(partial.pop("beforeInvalidsNames"), "exact")
+        partial["beforeInvalids"]["APP_CODE"] = [["VIEW", "MY_VIEW"]]
+        partial_file.write_text(json.dumps(partial), encoding="utf-8")
+        # An object that was not in the old baseline is still refused.
+        self._fail_at(None)
+        state = self._read_state()
+        state["envs"]["staging"]["afterInvalids"] = [*invalids, {"objectType": "VIEW", "objectName": "other_view"}]
+        state["calls"] = []
+        self._write_state(state)
+        code, _, err = self._stage("resume-old", "--resume")
+        self.assertEqual(code, 1)
+        self.assertIn("VIEW other_view", err)
+        self.assertNotIn("my_view", err)
+        recompiles = [c["driver"] for c in self._read_state()["calls"] if c["driverName"] == "release-recompile.sql"]
+        self.assertEqual(len(recompiles), 1)
+        self.assertNotIn("my_view", recompiles[0])
+        # The record that failed resume wrote must not mark the upper-case names as exact.
+        again = json.loads(partial_file.read_text(encoding="utf-8"))
+        self.assertNotEqual(again["commit"] + again["error"], partial["commit"] + partial["error"])
+        self.assertEqual(again["beforeInvalids"]["APP_CODE"], [["VIEW", "MY_VIEW"]])
+        self.assertNotIn("beforeInvalidsNames", again)
+        state = self._read_state()
+        state["envs"]["staging"]["afterInvalids"] = invalids
+        self._write_state(state)
+        code, _, err = self._stage("resume-old", "--resume")
+        self.assertEqual(code, 0, err)
 
     def test_interrupt_after_ddl_writes_the_resume_record(self) -> None:
         bundle = self._make_two_ddl_bundle("ctrlc-rel")

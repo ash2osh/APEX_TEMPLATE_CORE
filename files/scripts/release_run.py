@@ -15,7 +15,9 @@ from itertools import groupby
 from pathlib import Path
 from typing import Any
 
-from .release_state import build_partial, clear_partial, recorded_execution_plan, write_partial
+from .release_state import (
+    build_partial, clear_partial, partial_has_exact_invalid_names, recorded_execution_plan, write_partial,
+)
 from .release_base import (
     BundleStep, INTERRUPTED_MESSAGE, PreflightResult, ReleaseError, ReleaseUsageError, _acquire_release_lock,
     _parse_bundle_slug, _read_json_object, _safe_bundle_dir, _unique_run_id, _utc_now, _write_json_lf,
@@ -28,8 +30,8 @@ from .release_session import (
 from .release_git import _git_create_release_tag, _git_head_sha, _verify_prod_git_clean
 from .release_preflight import _plan_lines, _preflight_bundle
 from .release_drivers import (
-    _invalid_set, _render_apply_driver, _render_batch_apply_driver, _render_before_invalids_driver,
-    _render_post_apply_driver, _render_recompile_driver, _render_verify_driver,
+    _invalid_set, _recompile_errors, _recompile_targets, _render_apply_driver, _render_batch_apply_driver,
+    _render_before_invalids_driver, _render_post_apply_driver, _render_recompile_driver, _render_verify_driver,
 )
 from .release_record import _call_app_deployer, _capture_live_hashes, _invoke_app_deploy, _record_run_state
 
@@ -81,6 +83,8 @@ class RunContext:
     after_invalids: dict[str, set[tuple[str, str]]] = field(default_factory=dict)
     new_invalids: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     recompiled: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+    # ASHARIF 2026-12-23: objects the recompile tried and left invalid, with Oracle's last error (may be empty)
+    recompile_failed: dict[str, dict[tuple[str, str], str]] = field(default_factory=dict)
     warnings_by_schema: dict[str, list[Mapping[str, Any]]] = field(default_factory=dict)
     timings: dict[str, float] = field(default_factory=dict)
     completed_phases: list[str] = field(default_factory=list)
@@ -281,6 +285,30 @@ def _phase_backup(ctx: RunContext) -> None:
         ctx.timings["backup"] = round(time.monotonic() - t1, 3)
 
 
+def _baseline_names_are_exact(ctx: RunContext) -> bool:
+    """False when the baseline came from an older partial record, which holds the names in upper case."""
+    return not ctx.pre.resume_baseline or partial_has_exact_invalid_names(ctx.pre.partial or {})
+
+
+def _new_invalid_objects(ctx: RunContext, schema: str, after: set[tuple[str, str]]) -> list[tuple[str, str]]:
+    """The objects invalid now that were not invalid before the run."""
+    before = ctx.before_invalids[schema]
+    if _baseline_names_are_exact(ctx):
+        return sorted(after - before)
+    # ASHARIF 2026-12-23: an older record cannot tell "my_view" from MY_VIEW, so it is compared without letter case.
+    folded = {(obj_type, name.upper()) for obj_type, name in before}
+    return sorted(item for item in after if (item[0], item[1].upper()) not in folded)
+
+
+def _describe_new_invalid(item: tuple[str, str], failed: Mapping[tuple[str, str], str]) -> str:
+    """Describe one new invalid object: TYPE NAME, tagged when the recompile tried it and it stayed invalid."""
+    text = f"{item[0]} {item[1]}"
+    if item not in failed:
+        return text
+    reason = f"; Oracle: {failed[item]}" if failed[item] else ""
+    return f"{text} (still invalid after a recompile{reason})"
+
+
 def _check_post_apply(ctx: RunContext, schema: str, post_payload: Mapping[str, Any], schema_code_steps: Sequence[BundleStep]) -> None:
     """Refuse compile errors, new invalid objects and code objects that are missing or not VALID."""
     code_errors = post_payload.get("errors") or []
@@ -295,15 +323,14 @@ def _check_post_apply(ctx: RunContext, schema: str, post_payload: Mapping[str, A
     if code_warnings:
         ctx.warnings_by_schema[schema] = list(code_warnings)
 
-    before_set = ctx.before_invalids[schema]
     after_set = _invalid_set(post_payload.get("invalids") or [])
-    delta = sorted(after_set - before_set)
+    delta = _new_invalid_objects(ctx, schema, after_set)
     ctx.after_invalids[schema] = after_set
     ctx.new_invalids[schema] = delta
     if delta:
-        names = ", ".join(f"{t} {n}" for t, n in delta)
-        tried = " (still invalid after a recompile)" if schema in ctx.recompiled else ""
-        raise ReleaseError(f"New invalid objects appeared in {schema}: {names}{tried}")
+        failed = ctx.recompile_failed.get(schema, {})
+        names = ", ".join(_describe_new_invalid(item, failed) for item in delta)
+        raise ReleaseError(f"New invalid objects appeared in {schema}: {names}")
 
     expected_map = {
         (str(item.get("objectType", "")).upper(), str(item.get("objectName", "")).upper()): str(
@@ -366,31 +393,38 @@ def _recompile_and_check(
     already invalid before the run are never touched, and an object that does not compile still refuses the run.
     """
     _say(f"  Checking {schema}: compile errors and new invalid objects")
-    stale = sorted(_invalid_set(post_payload.get("invalids") or []) - ctx.before_invalids[schema])
-    if stale and not post_payload.get("errors"):
+    after_set = _invalid_set(post_payload.get("invalids") or [])
+    stale = _new_invalid_objects(ctx, schema, after_set)
+    # ASHARIF 2026-12-23: the figures are set before the recompile session, so a failure in it does not report 0
+    ctx.after_invalids[schema] = after_set
+    ctx.new_invalids[schema] = stale
+    # Only the types the recompile statements cover are tried; the others are never named as recompiled.
+    tried = _recompile_targets(stale)
+    if tried and not post_payload.get("errors"):
         driver_sql = _render_recompile_driver(
             ctx.targets[schema],
-            stale,
+            tried,
             confirm_target=ctx.confirm_target,
             preflight_con_name=ctx.identities[schema].get("con_name"),
         )
-        if driver_sql:
-            _say(f"  {schema}: recompiling {len(stale)} object(s) this run made invalid: "
-                 + ", ".join(f"{t} {n}" for t, n in stale))
-            output = _run_driver(
-                ctx.runner,
-                ctx.targets[schema],
-                ctx.tmp_path / f"recompile-{schema}",
-                "release-recompile.sql",
-                driver_sql,
-                phase="apply",
-                environ=ctx.values,
-            )
-            if "RELEASE_RECOMPILE_DONE" not in set(output.splitlines()):
-                raise ReleaseError(f"Recompile did not emit RELEASE_RECOMPILE_DONE for {schema}")
-            post_payload = _read_post_apply(ctx, schema, code_steps, "post-recompile")
-            still_invalid = _invalid_set(post_payload.get("invalids") or [])
-            ctx.recompiled[schema] = [item for item in stale if item not in still_invalid]
+        _say(f"  {schema}: recompiling {len(tried)} object(s) this run made invalid: "
+             + ", ".join(f"{t} {n}" for t, n in tried))
+        output = _run_driver(
+            ctx.runner,
+            ctx.targets[schema],
+            ctx.tmp_path / f"recompile-{schema}",
+            "release-recompile.sql",
+            driver_sql,
+            phase="apply",
+            environ=ctx.values,
+        )
+        if "RELEASE_RECOMPILE_DONE" not in set(output.splitlines()):
+            raise ReleaseError(f"Recompile did not emit RELEASE_RECOMPILE_DONE for {schema}")
+        errors = _recompile_errors(output, tried)
+        post_payload = _read_post_apply(ctx, schema, code_steps, "post-recompile")
+        still_invalid = _invalid_set(post_payload.get("invalids") or [])
+        ctx.recompiled[schema] = [item for item in tried if item not in still_invalid]
+        ctx.recompile_failed[schema] = {item: errors.get(item, "") for item in tried if item in still_invalid}
     _check_post_apply(ctx, schema, post_payload, code_steps)
     _say(f"  {schema}: no compile errors, no new invalid objects")
 
@@ -687,6 +721,7 @@ def _write_partial_record(ctx: RunContext, error: str) -> None:
             identities=ctx.identities,
             before_invalids=ctx.before_invalids,
             execution_plan=plan,
+            exact_invalid_names=_baseline_names_are_exact(ctx),
         )
         if partial["steps"]:
             try:

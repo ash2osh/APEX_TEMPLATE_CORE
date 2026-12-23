@@ -170,6 +170,18 @@ class StagingNeutralizeTests(unittest.TestCase):
             with self.subTest(call=call):
                 self.assertLess(guard, sql.index(call))
 
+    def test_restore_refuses_production_looking_observed_name_before_the_undo_file(self) -> None:
+        # ASHARIF 2026-12-23: --restore carries the same observed-name guard as --apply, before any change
+        restore = self.repo / "x-restore.sql"
+        sql = module.restore_script(CONFIRM, restore)
+        guard = sql.index("Refusing: the observed database name looks like production")
+        self.assertLess(guard, sql.index("WHENEVER SQLERROR CONTINUE"))
+        self.assertLess(guard, sql.index(f'@"{restore.as_posix()}"'))
+        for attribute in ("DB_UNIQUE_NAME", "DB_NAME", "SERVICE_NAME"):
+            with self.subTest(attribute=attribute):
+                self.assertIn(f"REGEXP_LIKE(REGEXP_REPLACE(NVL(SYS_CONTEXT('USERENV', '{attribute}'), ' ')", sql)
+        self.assertIn("(pre|non)[-_.]?(prod|prd)", sql)
+
     def test_capture_and_check_scripts_never_change_anything(self) -> None:
         sql = module.inventory_script(("APP_STAGE",))
         for call in ("DISABLE(", "ENABLE(", "REMOVE_HOST_ACE", "APPEND_HOST_ACE", "COMMIT"):
@@ -331,6 +343,16 @@ class StagingNeutralizeTests(unittest.TestCase):
     def test_restore_file_path_must_be_inside_scratch_staging_neutralize(self) -> None:
         with self.assertRaises(module.NeutralizeError):
             module._check_restore_path(str(self.root / "elsewhere.sql"), self.repo)
+
+    def test_restore_prints_sqlcl_error_reason_on_stderr(self) -> None:
+        path = self.make_undo_file()
+        reason = "ORA-20002: Refusing: the observed database name looks like production"
+        code, _, err, _ = self.run_main(
+            ["--restore", str(path), "--confirm-target", CONFIRM, "-y"],
+            sqlcl=FakeSqlcl(error=SqlclError(reason, self.repo)),
+        )
+        self.assertEqual(module.EXIT_ERROR, code)
+        self.assertIn(reason, err)
 
     # ---- the wrapper's exit codes map exactly ---------------------------------------------
 
