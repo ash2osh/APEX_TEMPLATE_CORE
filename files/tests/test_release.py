@@ -2934,6 +2934,26 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertNotIn("J1", sql)
         self.assertEqual(release._render_recompile_driver(target, [("JOB", "J1")]), "")
 
+    def test_invalid_set_keeps_the_case_of_object_names(self) -> None:
+        # ASHARIF 2026-12-23: a quoted mixed-case name is a different object from its upper-case twin; only the type is folded
+        items = [{"objectType": "view", "objectName": "my_view"}, {"objectType": "VIEW", "objectName": "MY_VIEW"}]
+        self.assertEqual(release._invalid_set(items), {("VIEW", "my_view"), ("VIEW", "MY_VIEW")})
+
+    def test_run_recompiles_a_quoted_mixed_case_object_by_its_own_name(self) -> None:
+        # ASHARIF 2026-12-23: the recompile statement must name the object as ALL_OBJECTS spells it
+        self._make_two_ddl_bundle("mixed-rel")
+        state = self._read_state()
+        state["envs"]["staging"].update(
+            beforeInvalids=[], afterInvalids=[{"objectType": "VIEW", "objectName": "my_view"}], recompileFixes=["my_view"])
+        state["calls"] = []
+        self._write_state(state)
+        code, _, err = self._stage("mixed-rel")
+        self.assertEqual(code, 0, err)
+        calls = [c for c in self._read_state()["calls"] if c["driverName"] == "release-recompile.sql"]
+        self.assertEqual(len(calls), 1)
+        self.assertIn("""'ALTER VIEW "APP_CODE"."my_view" COMPILE'""", calls[0]["driver"])
+        self.assertNotIn('"MY_VIEW"', calls[0]["driver"])
+
     def test_resume_checks_original_invalids_even_without_remaining_sql(self) -> None:
         for remaining in (False, True):
             with self.subTest(remaining=remaining):
@@ -2963,6 +2983,41 @@ class ReleaseBundleTests(unittest.TestCase):
                                      for call in self._read_state()["calls"]))
                 partial = json.loads((bundle / "state/staging.partial.json").read_text(encoding="utf-8"))
                 self.assertEqual(partial["beforeInvalids"]["APP_CODE"], [])
+
+    def test_resume_keeps_a_mixed_case_invalid_from_before_out_of_the_new_list(self) -> None:
+        # ASHARIF 2026-12-23: the partial record stores the baseline with the names' case, so a resume compares exactly
+        bundle = self._make_two_ddl_bundle("resume-mixed")
+        invalids = [{"objectType": "VIEW", "objectName": "my_view"}]
+        state = self._read_state()
+        state["envs"]["staging"].update(beforeInvalids=invalids, afterInvalids=invalids)
+        self._write_state(state)
+        self._fail_at("01-ddl/002-add-note.sql")
+        self.assertEqual(self._stage("resume-mixed")[0], 1)
+        partial = json.loads((bundle / "state" / "staging.partial.json").read_text(encoding="utf-8"))
+        self.assertEqual(partial["beforeInvalids"]["APP_CODE"], [["VIEW", "my_view"]])
+        self.assertEqual(partial["beforeInvalidsNameCase"], "exact")
+        self._fail_at(None)
+        code, _, err = self._stage("resume-mixed", "--resume")
+        self.assertEqual(code, 0, err)
+
+    def test_resume_refuses_a_partial_record_with_upper_cased_names(self) -> None:
+        # ASHARIF 2026-12-23: a record written before names kept their case cannot be compared exactly; refuse it
+        bundle = self._make_two_ddl_bundle("legacy-rel")
+        state = self._read_state()
+        invalids = [{"objectType": "VIEW", "objectName": "my_view"}]
+        state["envs"]["staging"].update(beforeInvalids=invalids, afterInvalids=invalids)
+        self._write_state(state)
+        self._fail_at("01-ddl/002-add-note.sql")
+        self.assertEqual(self._stage("legacy-rel")[0], 1)
+        path = bundle / "state" / "staging.partial.json"
+        partial = json.loads(path.read_text(encoding="utf-8"))
+        partial.pop("beforeInvalidsNameCase", None)
+        partial["beforeInvalids"]["APP_CODE"] = [["VIEW", "MY_VIEW"]]
+        path.write_text(json.dumps(partial), encoding="utf-8", newline="\n")
+        self._fail_at(None)
+        code, _, err = self._stage("legacy-rel", "--resume")
+        self.assertEqual(code, 1, err)
+        self.assertIn("upper-cased object names", err)
 
     def test_interrupt_after_ddl_writes_the_resume_record(self) -> None:
         bundle = self._make_two_ddl_bundle("ctrlc-rel")

@@ -553,5 +553,6 @@ def _render_verify_driver(
     return "\n".join(lines)
 
 
+# ASHARIF 2026-12-23: the name keeps its case as ALL_OBJECTS has it (a quoted mixed-case name is another object); only the type is folded.
 def _invalid_set(items: Sequence[Mapping[str, Any]]) -> set[tuple[str, str]]:
-    return {(str(i.get("objectType", "")).upper(), str(i.get("objectName", "")).upper()) for i in items}
+    return {(str(i.get("objectType", "")).upper(), str(i.get("objectName", ""))) for i in items}
