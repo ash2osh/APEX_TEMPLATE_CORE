@@ -34,6 +34,7 @@ _RELATION_TYPES = ("TABLE", "VIEW", "MATERIALIZED VIEW")
 # A string holds SQL when it begins like a statement and is not the text of a message or a comment.
 _SQL_STRING_RE = re.compile(r"(?is)\A(?:N?Q'.|N?')\s*(?:CREATE|ALTER|DROP|BEGIN|DECLARE)\b")
 _MESSAGE_CONTEXT_RE = re.compile(r"(?i)(?:\bIS|\bPUT(?:_LINE)?\s*\(|\bRAISE_APPLICATION_ERROR\s*\([^,()]*,)\s*\Z")
+_FUNCTION_ERROR = "the query names a database function"
 _LABEL_IN_DRIVER = 200  # characters of a need's label in the driver's marker line
 
 
@@ -200,7 +201,7 @@ def _query_lines(sql: str, owner: str, session_schema: str) -> list[str]:
     lines += [
         "    IF l_names IS NOT NULL THEN",
         "      l_item.put('found', FALSE);",
-        "      l_item.put('error', 'the query names a database function:' || l_names);",
+        f"      l_item.put('error', '{_FUNCTION_ERROR}:' || l_names);",
         "    ELSE",
         *run,
         "    END IF;",
@@ -279,6 +280,8 @@ def _render_needs_driver(target: Target, items: Sequence[tuple[int, Need, str]])
 def _need_failure(need: Need, env: str, result: Mapping[str, Any], login: str) -> str:
     error = " ".join(str(result.get("error") or "").split())
     if need.kind == "query":
+        if error.startswith(_FUNCTION_ERROR):
+            error += "; a table alias with the name of a function counts too, so rename it"
         reason = f"the query failed on {env}: {error}" if error else f"the query returned no row on {env}"
         return f"needs: {need.label.removeprefix('query ')} ({reason})"
     return f"needs: {need.label} does not exist on {env}, or {login} cannot see it"

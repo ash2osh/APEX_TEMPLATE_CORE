@@ -26,8 +26,8 @@ from .release_fields import environment_problem, parse_accepts_changes, parse_en
 from .release_manifest import _load_and_validate_manifest, _load_env, _resolve_schema_target
 from .release_session import _default_code_filename, _fetch_schema_objects, _format_collected_sql, _source_text_for_hash
 from .release_gate import (
-    _bundle_execution_plan, _bundle_fingerprints, _latest_deployed_copy, _load_env_state, _other_bundle_copies, _status_label,
-    _superseded_json,
+    _bundle_execution_plan, _bundle_fingerprints, _bundle_is_closed, _latest_deployed_copy, _load_env_state,
+    _other_bundle_copies, _status_label, _superseded_json,
 )
 
 
@@ -75,10 +75,12 @@ def _release_folders(repo_root: Path) -> tuple[list[dict[str, Any]], list[dict[s
                     "apps": len(data.get("apps") or []),
                 },
                 **_folder_fields(data),
+                "superseded": False,
             }
             # ASHARIF 2026-11-25: effective status from the files and state/staging.json
             try:
                 _m, list_steps, list_schemas, list_apps, _f = _load_and_validate_manifest(child, child.name)
+                entry["superseded"] = _bundle_is_closed(data, list_steps)
                 current, app_shas = _bundle_fingerprints(repo_root, list_steps, list_apps)
                 staging_state = _load_env_state(child, child.name, "staging")
                 effective, mismatches = effective_status(
@@ -101,7 +103,8 @@ def _release_folders(repo_root: Path) -> tuple[list[dict[str, Any]], list[dict[s
 
 
 def _open_folders(drafts: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    return [item for item in drafts if item["acceptsChanges"]]
+    """Folders to offer for new work: a folder whose every step is superseded has nothing left to run."""
+    return [item for item in drafts if item["acceptsChanges"] and not item["superseded"]]
 
 
 def _folder_detail_lines(item: Mapping[str, Any]) -> list[str]:
@@ -131,10 +134,12 @@ def cmd_list(repo_root: Path, fmt: str) -> int:
         return 0
     print("\n".join(_open_folder_lines(_open_folders(drafts))))
     # A closed folder can still be checked and run; it only takes no new code. A deployed one is locked anyway.
-    closed = [item for item in [*drafts, *deployed] if not item["acceptsChanges"]]
+    closed = [item for item in drafts if not item["acceptsChanges"] or item["superseded"]]
+    closed += [item for item in deployed if not item["acceptsChanges"]]
     print("Closed, do not add code:")
     for item in closed:
-        print("\n".join([f"  - {item['slug']} [{item['label']}]", *_folder_detail_lines(item)]))
+        reason = "; every step is superseded" if item["superseded"] else ""
+        print("\n".join([f"  - {item['slug']} [{item['label']}{reason}]", *_folder_detail_lines(item)]))
     if not closed:
         print("  (none)")
     print("Deployed (locked) releases:")
