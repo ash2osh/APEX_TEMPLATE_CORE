@@ -355,6 +355,8 @@ def restore_script(confirmed: str, restore_file: Path) -> str:
         _HEADER
         + "WHENEVER SQLERROR EXIT FAILURE ROLLBACK\n"
         + _guard_block(confirmed)
+        # ASHARIF 2026-12-23: the same observed-name check as --apply, before the undo file changes anything
+        + "BEGIN\n" + _production_name_guard() + "END;\n/\n"
         + "WHENEVER SQLERROR CONTINUE\n"
         + f'@"{restore_file.as_posix()}"\n'
         + "COMMIT;\n"
