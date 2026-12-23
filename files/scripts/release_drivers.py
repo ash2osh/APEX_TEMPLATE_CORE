@@ -530,7 +530,7 @@ def _recompile_errors(output: str, objects: Sequence[tuple[str, str]]) -> dict[t
     errors: dict[tuple[str, str], str] = {}
     for raw in output.splitlines():
         parts = raw.strip().split("|", 2)
-        if len(parts) == 3 and parts[0] == "RELEASE_RECOMPILE_ERROR" and parts[1].isdigit() and int(parts[1]) < len(targets):
+        if len(parts) == 3 and parts[0] == "RELEASE_RECOMPILE_ERROR" and parts[1].isascii() and parts[1].isdigit() and int(parts[1]) < len(targets):
             errors[targets[int(parts[1])]] = parts[2]
     return errors
 

@@ -344,6 +344,16 @@ class StagingNeutralizeTests(unittest.TestCase):
         with self.assertRaises(module.NeutralizeError):
             module._check_restore_path(str(self.root / "elsewhere.sql"), self.repo)
 
+    def test_restore_prints_sqlcl_error_reason_on_stderr(self) -> None:
+        path = self.make_undo_file()
+        reason = "ORA-20002: Refusing: the observed database name looks like production"
+        code, _, err, _ = self.run_main(
+            ["--restore", str(path), "--confirm-target", CONFIRM, "-y"],
+            sqlcl=FakeSqlcl(error=SqlclError(reason, self.repo)),
+        )
+        self.assertEqual(module.EXIT_ERROR, code)
+        self.assertIn(reason, err)
+
     # ---- the wrapper's exit codes map exactly ---------------------------------------------
 
     def test_two_modes_at_once_is_an_argument_error(self) -> None:

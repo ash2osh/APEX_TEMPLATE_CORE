@@ -2988,6 +2988,27 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertNotIn("J1", sql)
         self.assertEqual(release._render_recompile_driver(target, [("JOB", "J1")]), "")
 
+    def test_recompile_errors_parses_pipes_ignores_bad_indices_and_keeps_last(self) -> None:
+        from scripts.release_drivers import _recompile_errors
+
+        objects = [("VIEW", "my_view"), ("JOB", "J1"), ("PACKAGE BODY", "P1")]
+        output = "\n".join([
+            "RELEASE_RECOMPILE_ERROR|0|ORA-00001: a|b|c",
+            "RELEASE_RECOMPILE_ERROR|0|ORA-01031: insufficient privileges",
+            "RELEASE_RECOMPILE_ERROR|1|ORA-04021: timeout|waiting",
+            "RELEASE_RECOMPILE_ERROR|2|ORA-99999: out of range",
+            "RELEASE_RECOMPILE_ERROR|²|ORA-99999: non-ascii digit",
+            "RELEASE_RECOMPILE_ERROR|bad",
+            "OTHER_PREFIX|0|ORA-99999: wrong prefix",
+        ])
+        self.assertEqual(
+            _recompile_errors(output, objects),
+            {
+                ("VIEW", "my_view"): "ORA-01031: insufficient privileges",
+                ("PACKAGE BODY", "P1"): "ORA-04021: timeout|waiting",
+            },
+        )
+
     def test_invalid_set_keeps_the_case_of_object_names(self) -> None:
         # ASHARIF 2026-12-23: a quoted mixed-case name is a different object from its upper-case twin; only the type is folded
         items = [{"objectType": "view", "objectName": "my_view"}, {"objectType": "VIEW", "objectName": "MY_VIEW"}]

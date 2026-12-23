@@ -665,7 +665,7 @@ def do_restore(args: argparse.Namespace, connection: str, repo_root: Path, run_b
         db_unique, con_name, session_user = report.identity
         print(f"SYS_CONTEXT DB_UNIQUE_NAME={db_unique}  CON_NAME={con_name}  SESSION_USER={session_user}")
     if error is not None:
-        print(f"team error: the undo reported errors; some statements may not have run. Logs: {run_dir}", file=sys.stderr)
+        print(f"team error: the undo reported errors ({error}); some statements may not have run. Logs: {run_dir}", file=sys.stderr)
         return EXIT_ERROR
     print(f"Undo finished. Run logs: {run_dir}")
     _print_reminders()
