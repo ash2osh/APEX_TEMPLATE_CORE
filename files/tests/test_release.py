@@ -3046,29 +3046,9 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertEqual(self._stage("resume-mixed")[0], 1)
         partial = json.loads((bundle / "state" / "staging.partial.json").read_text(encoding="utf-8"))
         self.assertEqual(partial["beforeInvalids"]["APP_CODE"], [["VIEW", "my_view"]])
-        self.assertEqual(partial["beforeInvalidsNameCase"], "exact")
         self._fail_at(None)
         code, _, err = self._stage("resume-mixed", "--resume")
         self.assertEqual(code, 0, err)
-
-    def test_resume_refuses_a_partial_record_with_upper_cased_names(self) -> None:
-        # ASHARIF 2026-12-23: a record written before names kept their case cannot be compared exactly; refuse it
-        bundle = self._make_two_ddl_bundle("legacy-rel")
-        state = self._read_state()
-        invalids = [{"objectType": "VIEW", "objectName": "my_view"}]
-        state["envs"]["staging"].update(beforeInvalids=invalids, afterInvalids=invalids)
-        self._write_state(state)
-        self._fail_at("01-ddl/002-add-note.sql")
-        self.assertEqual(self._stage("legacy-rel")[0], 1)
-        path = bundle / "state" / "staging.partial.json"
-        partial = json.loads(path.read_text(encoding="utf-8"))
-        partial.pop("beforeInvalidsNameCase", None)
-        partial["beforeInvalids"]["APP_CODE"] = [["VIEW", "MY_VIEW"]]
-        path.write_text(json.dumps(partial), encoding="utf-8", newline="\n")
-        self._fail_at(None)
-        code, _, err = self._stage("legacy-rel", "--resume")
-        self.assertEqual(code, 1, err)
-        self.assertIn("upper-cased object names", err)
 
     def test_interrupt_after_ddl_writes_the_resume_record(self) -> None:
         bundle = self._make_two_ddl_bundle("ctrlc-rel")

@@ -423,8 +423,6 @@ def build_partial(
         "error": error[:500],
         "identities": live,
         "beforeInvalids": {schema: sorted(objects) for schema, objects in (before_invalids or {}).items()},
-        # ASHARIF 2026-12-23: names are stored with their case; records without this marker upper-cased them
-        "beforeInvalidsNameCase": "exact",
         **({"executionPlan": execution_plan} if execution_plan is not None else {}),
         "steps": steps,
     }
@@ -442,12 +440,6 @@ def partial_invalid_baseline(partial: Mapping[str, Any], schemas: Iterable[str])
             raise StateError(
                 f"--resume: original invalid-object baseline missing or invalid for {schema}; "
                 "rerun with --full or move the partial record aside"
-            )
-        # ASHARIF 2026-12-23: an older record upper-cased the names, so a quoted mixed-case object cannot be matched
-        if rows and partial.get("beforeInvalidsNameCase") != "exact":
-            raise StateError(
-                f"--resume: the invalid-object baseline for {schema} was recorded with upper-cased object names "
-                "by an earlier release; rerun with --full or move the partial record aside"
             )
         result[schema] = {(obj_type, name) for obj_type, name in rows}
     return result
