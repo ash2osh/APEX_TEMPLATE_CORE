@@ -113,6 +113,12 @@ class NeedsTests(_RulesCase):
         self.assertIn("ORA-00942", out)
         self.assertIn("ORDERS.PAYMENT_METHOD", out)
 
+    def test_a_name_that_is_also_a_function_says_how_to_correct_the_query(self) -> None:
+        self._needing(QUERY_NEED)
+        self._env_state("staging", needErrors={"query at least one paid order": "the query names a database function: V"})
+        out = self._run_cli(["check", "rel-a", "--env", "staging"])[1]
+        self.assertIn("database function: V; a table alias with the name of a function counts too, so rename it", out)
+
     def test_resume_tests_the_needs_again(self) -> None:
         self._bundle("rel-a", [so.PKG_A])
         self._ddl("rel-a", {"001-a.sql": "ALTER TABLE t1 ADD (a NUMBER);\n", "002-b.sql": "ALTER TABLE t1 ADD (b NUMBER);\n"})
@@ -481,6 +487,17 @@ class FeatureTests(_RulesCase):
         self.assertNotIn("rel-b", open_group)
         self.assertIn("- rel-b", rest.split("Deployed")[0])
         self.assertIn("features: Old idea", rest)
+
+    def test_list_does_not_offer_a_folder_whose_every_step_is_superseded(self) -> None:
+        self._bundle("rel-old", [so.PKG_B])
+        self._bundle("rel-new", [so.PKG_B2])
+        self._link("rel-old", "b.sql", "rel-new", "b2.sql")
+        open_group, closed = self._run_cli(["list"])[1].split("Closed, do not add code:")
+        self.assertNotIn("rel-old", open_group)
+        self.assertIn("1- rel-new", open_group)
+        self.assertIn("- rel-old [draft; every step is superseded]", closed)
+        rows = {row["slug"]: row["superseded"] for row in self._json(["list"])["draft"]}
+        self.assertEqual(rows, {"rel-old": True, "rel-new": False})
 
     def test_list_json_returns_the_new_fields(self) -> None:
         self._bundle("rel-a", [so.PKG_A])
