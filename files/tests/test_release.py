@@ -2982,6 +2982,9 @@ class ReleaseBundleTests(unittest.TestCase):
         sql = release._render_recompile_driver(target, [("VIEW", "It's"), ("JOB", "J1")], confirm_target="STAGEDB_UNQ")
         self.assertLess(sql.index("-20901"), sql.index("ALTER VIEW"))
         self.assertIn("""'ALTER VIEW "APP_CODE"."It''s" COMPILE'""", sql)
+        self.assertIn("SET LINESIZE 32767", sql)
+        self.assertIn("l_report := (pass = 2);", sql)
+        self.assertIn("IF l_report THEN", sql)
         self.assertNotIn("J1", sql)
         self.assertEqual(release._render_recompile_driver(target, [("JOB", "J1")]), "")
 
