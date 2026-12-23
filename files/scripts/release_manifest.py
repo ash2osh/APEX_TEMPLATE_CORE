@@ -14,6 +14,7 @@ from typing import Any
 
 from .db_targets import ORACLE_IDENTIFIER, Target, TargetResolutionError, resolve_target
 from .local_config import ConfigError, read_project_env
+from .release_fields import check_fields
 from .release_base import (
     BundleStep, CODE_MODES, PLSQL_CODE_TYPE_ANY_RE, ReleaseError, ReleaseUsageError, SCHEMA_VERSION, SECTION_DIRS,
     SHA256_RE, SQL_TOKEN_RE, SUPPORTED_OBJECT_TYPES, _DDL_IDENT_PART, _clean_ddl_ident, _parse_step_objects,
@@ -237,6 +238,7 @@ def _load_and_validate_manifest(
             if schema not in inferred_schemas:
                 inferred_schemas.append(schema)
 
+    check_fields(manifest, inferred_schemas)
     return manifest, steps, inferred_schemas, apps, forbidden_patterns
 
 

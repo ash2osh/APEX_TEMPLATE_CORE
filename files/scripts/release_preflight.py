@@ -27,6 +27,7 @@ from .release_base import (
     PreflightResult, ReleaseError, SCHEMA_VERSION, _is_reparse_or_symlink, _parse_bundle_slug, _safe_bundle_dir,
 )
 from .release_source import compute_source_sha256, normalize_source_for_hash
+from .release_fields import parse_features, parse_needs
 from .release_manifest import (
     _check_bundle_contents, _load_and_validate_manifest, _load_env, _resolve_env_file, _resolve_schema_target,
     _step_text,
@@ -36,6 +37,7 @@ from .release_git import (
     _git_ignored_bundle_paths, _git_ignored_dir_paths, _is_git_repo, _load_pinned_prod_bundle,
     _resolve_and_materialize_prod_apps,
 )
+from .release_needs import _drop_warning, _self_installed_needs, _test_needs
 from .release_gate import (
     _GateRefused, _bundle_execution_plan, _bundle_fingerprints, _bundle_gate, _collect_step_items, _load_env_partial, _load_env_state,
     _superseded_json, _superseded_line,
@@ -92,10 +94,15 @@ def _preflight_bundle(
     # ASHARIF 2026-11-30: cross-bundle checks read release.json files only; they run before any database session.
     superseded_steps = [s for s in steps if s.superseded_by is not None]
     gate = _bundle_gate(repo_root, slug, env, manifest, steps)
-    if gate.failures:
-        raise _GateRefused(gate, superseded_steps)
     # A superseded step is never applied: it leaves the apply set, drift candidates, fingerprints and checks.
     all_steps = [s for s in steps if s.superseded_by is None]
+    needs = parse_needs(manifest, schemas)
+    gate.failures.extend(_self_installed_needs(needs, all_steps, pinned_step_texts))
+    gate.warnings.extend(_drop_warning(needs, all_steps, pinned_step_texts))
+    if not parse_features(manifest):
+        gate.warnings.append('release.json has no "features": add a short text for each feature this folder holds')
+    if gate.failures:
+        raise _GateRefused(gate, superseded_steps)
     superseded_files = [s.rel_file for s in superseded_steps]
     ddl_files = [s.rel_file for s in all_steps if s.section == "ddl"]
     env_state = None if env == "prod" else _load_env_state(bundle_dir, slug, env)
@@ -251,6 +258,15 @@ def _preflight_bundle(
                         f"patch baseSha256 mismatch for {schema}.{step.object_name} ({step.object_type}): "
                         f"expected {step.base_sha256[:12]}..., live {live_sha[:12]}... (diff: {diff_path.relative_to(repo_root).as_posix()})"
                     )
+
+    # What must already exist is tested on every check, run and --resume, before the backup and before any DDL.
+    needs_report: list[dict[str, Any]] = []
+    if needs:
+        needs_report, missing_needs = _test_needs(
+            needs, env=env, values=values, targets=targets, identities=identities, confirm_target=confirm_target,
+            runner=runner, work_dir=work_dir,
+        )
+        failures.extend(missing_needs)
 
     # ASHARIF 2026-11-26: a state or partial record written on another database (or PDB) is refused, unless
     # --full (which replaces the state record). Never applied to prod: its gate compares files, not databases.
@@ -468,6 +484,8 @@ def _preflight_bundle(
         superseded=superseded_steps,
         gate_notes=gate.notes,
         duplicate_notes=gate.duplicate_notes,
+        warnings=gate.warnings,
+        needs=needs_report,
     )
 
 
@@ -546,6 +564,8 @@ def cmd_check(
         "superseded": _superseded_json(pre.superseded),
         "notes": pre.gate_notes,
         "duplicateNotes": pre.duplicate_notes,
+        "warnings": pre.warnings,
+        "needs": pre.needs,
         "resumed": pre.resumed,
         "resumeChanged": pre.resume_changed,
         "appsToDeploy": pre.apps_to_deploy,
@@ -614,12 +634,16 @@ def _print_gate_refusal(slug: str, env: str, fmt: str, refusal: _GateRefused) ->
             "superseded": _superseded_json(refusal.superseded),
             "notes": gate.notes,
             "duplicateNotes": gate.duplicate_notes,
+            "warnings": gate.warnings,
+            "needs": [],
             "failures": gate.failures,
         }, indent=2))
         return 1
     print(f"Release check: {slug} -> {env}")
     for note in gate.notes:
         print(f"  NOTE: {note}")
+    for text in gate.warnings:
+        print(f"  WARNING: {text}")
     for step in refusal.superseded:
         print(_superseded_line(step))
     print("  FAILURES:")
@@ -636,6 +660,11 @@ def _plan_lines(pre: PreflightResult, slug: str, env: str, *, resume: bool) -> l
         f"  State for {env}: apply {len(pre.to_apply)}, skip {len(plain_skipped)}, "
         f"resume-skip {len(pre.resumed)}, drift {len(pre.drifted)}"
     ]
+    lines.extend(f"  WARNING: {text}" for text in pre.warnings)
+    if pre.needs:
+        missing = sum(1 for item in pre.needs if not item["found"])
+        lines.append(f"  Needs on {env}: {len(pre.needs)} checked, {missing} missing")
+        lines.extend(f"    {'found  ' if item['found'] else 'MISSING'} {item['need']}" for item in pre.needs)
     # ASHARIF 2026-11-30: superseded steps are listed, never applied
     for step in pre.superseded:
         lines.append(_superseded_line(step))

@@ -47,6 +47,9 @@ BASE_ENV = {
     "PROD_EXPECTED_USER": "APP_LOGIN",
 }
 
+# `release new` needs the feature, the environments and the developer's choice of a new folder.
+NEW_ARGS = ("--feature", "Test feature", "--environments", "dev,staging,prod", "--developer-chose-new")
+
 TARGET_PKG_SOURCE = (
     "PACKAGE BODY ORDERS_PKG AS\n"
     "  FUNCTION get_count RETURN NUMBER IS BEGIN RETURN 1; END;\n"
@@ -203,6 +206,20 @@ if "RELEASE_FETCH_BEGIN" in driver:
     print(json.dumps(payload))
     print("RELEASE_FETCH_END")
     print("RELEASE_FETCH_VERIFIED")
+    sys.exit(0)
+
+if "RELEASE_NEEDS_BEGIN" in driver:
+    # needsPresent holds the labels that exist, for example "column APP_CODE.ORDERS.NOTES" or "query <message>".
+    results = []
+    for index, label in re.findall(r"-- RELEASE_NEED (\d+) ([^\n]+)", driver):
+        entry = {"index": int(index), "found": label in env_state.get("needsPresent", [])}
+        if label in env_state.get("needErrors", {}):
+            entry = {"index": int(index), "found": False, "error": env_state["needErrors"][label]}
+        results.append(entry)
+    print("RELEASE_NEEDS_BEGIN")
+    print(json.dumps({"identity": identity, "needs": results}))
+    print("RELEASE_NEEDS_END")
+    print("RELEASE_NEEDS_VERIFIED")
     sys.exit(0)
 
 # Single-schema apply session: steps then the post-apply check. The before-invalids baseline comes from its own session.
@@ -416,7 +433,7 @@ class ReleaseBundleTests(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def test_new_and_list_draft_and_deployed(self) -> None:
-        code, out, _ = self._run_cli(["new", "r01-orders"])
+        code, out, _ = self._run_cli(["new", "r01-orders", *NEW_ARGS])
         self.assertEqual(code, 0, out)
         bundle = self.root / "releases" / "r01-orders"
         for sub in ("01-ddl", "02-code", "03-ords", "04-verify"):
@@ -426,12 +443,12 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertEqual(manifest["slug"], "r01-orders")
 
         # Duplicate slug refused
-        code, _, err = self._run_cli(["new", "r01-orders"])
+        code, _, err = self._run_cli(["new", "r01-orders", *NEW_ARGS])
         self.assertEqual(code, 1)
         self.assertIn("already exists", err)
 
         # Create a second draft and mark one deployed
-        self.assertEqual(self._run_cli(["new", "r02-billing"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "r02-billing", *NEW_ARGS])[0], 0)
         manifest2 = json.loads((self.root / "releases" / "r02-billing" / "release.json").read_text(encoding="utf-8"))
         manifest2["status"] = "deployed"
         manifest2["deployedAt"] = "2026-11-24T00:00:00Z"
@@ -450,7 +467,7 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertEqual([d["slug"] for d in parsed["deployed"]], ["r02-billing"])
 
     def test_collect_strips_plsql_code_type_and_computes_patch_hash(self) -> None:
-        self.assertEqual(self._run_cli(["new", "patch-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "patch-rel", *NEW_ARGS])[0], 0)
         code, out, err = self._run_cli([
             "collect", "patch-rel", "--from", "dev", "--schema", "APP_CODE",
             "--object", "PACKAGE_BODY:ORDERS_PKG", "--mode", "patch", "--target-env", "prod",
@@ -482,7 +499,7 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertIn("CREATE OR REPLACE FORCE VIEW", view_sql)
 
     def test_check_enforces_new_existence_allow_existing_patch_hash_and_forbidden_patterns(self) -> None:
-        self.assertEqual(self._run_cli(["new", "chk-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "chk-rel", *NEW_ARGS])[0], 0)
         bundle = self.root / "releases" / "chk-rel"
         (bundle / "02-code" / "orders_pkg_package_body.sql").write_text(
             "CREATE OR REPLACE " + DEV_PKG_SOURCE + "/\n", encoding="utf-8", newline="\n"
@@ -543,7 +560,7 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertIn("PLSQL_CODE_TYPE", err)
 
     def test_run_staging_backup_invalid_delta_verify_and_confirm_target(self) -> None:
-        self.assertEqual(self._run_cli(["new", "run-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "run-rel", *NEW_ARGS])[0], 0)
         bundle = self.root / "releases" / "run-rel"
         (bundle / "01-ddl" / "001-add-col.sql").write_text("ALTER TABLE ORDERS ADD (NOTES VARCHAR2(50));\n", encoding="utf-8", newline="\n")
         (bundle / "02-code" / "orders_pkg_package_body.sql").write_text(
@@ -643,7 +660,7 @@ class ReleaseBundleTests(unittest.TestCase):
         subprocess.run(["git", "config", "user.name", "Test"], cwd=self.root, stdin=subprocess.DEVNULL, check=True, capture_output=True)
         subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=self.root, stdin=subprocess.DEVNULL, check=True, capture_output=True)
 
-        self.assertEqual(self._run_cli(["new", "prod-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "prod-rel", *NEW_ARGS])[0], 0)
         bundle = self.root / "releases" / "prod-rel"
         (bundle / "02-code" / "orders_pkg_package_body.sql").write_text(
             "CREATE OR REPLACE " + DEV_PKG_SOURCE + "/\n", encoding="utf-8", newline="\n"
@@ -706,7 +723,7 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertIn("deployed and locked", err)
 
     def test_code_compilation_errors_skip_backup_json_check_and_path_traversal(self) -> None:
-        self.assertEqual(self._run_cli(["new", "edge-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "edge-rel", *NEW_ARGS])[0], 0)
         bundle = self.root / "releases" / "edge-rel"
         (bundle / "02-code" / "orders_pkg_package_body.sql").write_text(
             "CREATE OR REPLACE " + DEV_PKG_SOURCE + "/\n", encoding="utf-8", newline="\n"
@@ -810,7 +827,7 @@ class ReleaseBundleTests(unittest.TestCase):
         }
         self._write_state(state)
 
-        code, _, err = self._run_cli(["new", "cross-schema-rel"], environ=multi_env)
+        code, _, err = self._run_cli(["new", "cross-schema-rel", *NEW_ARGS], environ=multi_env)
         self.assertEqual(code, 0, err)
         bundle = self.root / "releases" / "cross-schema-rel"
         (bundle / "01-ddl" / "001-cust-table.sql").write_text("CREATE TABLE cust_t (id NUMBER);\n", encoding="utf-8", newline="\n")
@@ -921,7 +938,7 @@ class ReleaseBundleTests(unittest.TestCase):
         }
         self._write_state(state)
 
-        self.assertEqual(self._run_cli(["new", "trg-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "trg-rel", *NEW_ARGS])[0], 0)
         code, _, err = self._run_cli([
             "collect", "trg-rel", "--from", "dev", "--schema", "APP_CODE",
             "--object", "TRIGGER:TRG_ENABLED", "--mode", "new",
@@ -943,7 +960,7 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertTrue(disabled_sql.endswith("DISABLE;\n"))
 
     def test_sqlcl_failure_preserves_log_and_surfaces_ora_error(self) -> None:
-        self.assertEqual(self._run_cli(["new", "fail-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "fail-rel", *NEW_ARGS])[0], 0)
         bundle = self.root / "releases" / "fail-rel"
         (bundle / "01-ddl" / "001-bad.sql").write_text("CREATE TABLE T (ID NUMBER);\n", encoding="utf-8", newline="\n")
         manifest = {
@@ -1039,7 +1056,7 @@ class ReleaseBundleTests(unittest.TestCase):
                 self.assertLess(rendered.index("-20902"), rendered.index("RELEASE_STEP_START:02-code/p.sql"))
 
         # (a) DB_UNIQUE_NAME changes between preflight and apply
-        self.assertEqual(self._run_cli(["new", "guard-db-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "guard-db-rel", *NEW_ARGS])[0], 0)
         bundle = self.root / "releases" / "guard-db-rel"
         (bundle / "01-ddl" / "001-ddl.sql").write_text("CREATE TABLE G_T (ID NUMBER);\n", encoding="utf-8", newline="\n")
         manifest = {
@@ -1075,7 +1092,7 @@ class ReleaseBundleTests(unittest.TestCase):
 
         # (b) Patch object's live source changes between preflight and apply
         self._write_state(self.default_state)
-        self.assertEqual(self._run_cli(["new", "guard-patch-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "guard-patch-rel", *NEW_ARGS])[0], 0)
         p_bundle = self.root / "releases" / "guard-patch-rel"
         (p_bundle / "02-code" / "app_code_orders_pkg_package_body.sql").write_text(
             "CREATE OR REPLACE " + DEV_PKG_SOURCE + "/\n", encoding="utf-8", newline="\n"
@@ -1135,7 +1152,7 @@ class ReleaseBundleTests(unittest.TestCase):
         }
         self._write_state(state)
 
-        self.assertEqual(self._run_cli(["new", "backup-cov-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "backup-cov-rel", *NEW_ARGS])[0], 0)
         bundle = self.root / "releases" / "backup-cov-rel"
         (bundle / "01-ddl" / "001-alter.sql").write_text(
             "ALTER TABLE APP_CODE.ORDERS ADD (NOTES VARCHAR2(50));\nDROP VIEW LEGACY_V;\n",
@@ -1212,7 +1229,7 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertEqual(self._read_state().get("appliedSteps", []), [])
 
     def test_prod_requires_clean_tracked_git_bundle_and_tags_release_commit(self) -> None:
-        self.assertEqual(self._run_cli(["new", "prod-clean-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "prod-clean-rel", *NEW_ARGS])[0], 0)
         bundle = self.root / "releases" / "prod-clean-rel"
         (bundle / "02-code" / "app_code_orders_pkg_package_body.sql").write_text(
             "CREATE OR REPLACE " + DEV_PKG_SOURCE + "/\n", encoding="utf-8", newline="\n"
@@ -1322,7 +1339,7 @@ class ReleaseBundleTests(unittest.TestCase):
         }
         self._write_state(state)
 
-        self.assertEqual(self._run_cli(["new", "dup-rel"], environ=multi_env)[0], 0)
+        self.assertEqual(self._run_cli(["new", "dup-rel", *NEW_ARGS], environ=multi_env)[0], 0)
         self.assertEqual(
             self._run_cli([
                 "collect", "dup-rel", "--from", "dev", "--schema", "APP_CODE",
@@ -1360,7 +1377,7 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertIn("duplicate bundle file reference", err)
 
     def test_app_env_preflight_validation_and_failure_report_after_sql_apply(self) -> None:
-        self.assertEqual(self._run_cli(["new", "app-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "app-rel", *NEW_ARGS])[0], 0)
         bundle = self.root / "releases" / "app-rel"
         (bundle / "01-ddl" / "001-t.sql").write_text("CREATE TABLE APP_T (ID NUMBER);\n", encoding="utf-8", newline="\n")
         manifest = {
@@ -1435,7 +1452,7 @@ class ReleaseBundleTests(unittest.TestCase):
         subprocess.run(["git", "add", ".gitignore"], cwd=self.root, stdin=subprocess.DEVNULL, check=True, capture_output=True)
         subprocess.run(["git", "commit", "-m", "Init"], cwd=self.root, stdin=subprocess.DEVNULL, check=True, capture_output=True)
 
-        self.assertEqual(self._run_cli(["new", "prod-pin-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "prod-pin-rel", *NEW_ARGS])[0], 0)
         bundle = self.root / "releases" / "prod-pin-rel"
         (bundle / "01-ddl" / "001-t.sql").write_text("CREATE TABLE COMMITTED_T (ID NUMBER);\n", encoding="utf-8", newline="\n")
         (bundle / "01-ddl" / "secret.ignored.sql").write_text("SELECT 1 FROM DUAL;\n", encoding="utf-8", newline="\n")
@@ -1536,7 +1553,7 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertEqual(tagged_sha, release_commit)
 
     def test_backup_session_identity_mismatch_aborts_before_writing_or_applying(self) -> None:
-        self.assertEqual(self._run_cli(["new", "backup-id-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "backup-id-rel", *NEW_ARGS])[0], 0)
         bundle = self.root / "releases" / "backup-id-rel"
         (bundle / "02-code" / "orders_pkg.sql").write_text("CREATE OR REPLACE " + DEV_PKG_SOURCE + "/\n", encoding="utf-8", newline="\n")
         manifest = {
@@ -1590,7 +1607,7 @@ class ReleaseBundleTests(unittest.TestCase):
             self.assertEqual(backup_sql_files, [])
 
     def test_ords_unbacked_steps_fail_closed_and_allow_unbacked_ords_records_coverage(self) -> None:
-        self.assertEqual(self._run_cli(["new", "ords-unbacked-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "ords-unbacked-rel", *NEW_ARGS])[0], 0)
         bundle = self.root / "releases" / "ords-unbacked-rel"
         (bundle / "03-ords" / "001-module.sql").write_text(
             "BEGIN ORDS.DEFINE_MODULE(p_module_name => 'demo', p_base_path => '/demo/'); END;\n/\n",
@@ -1651,7 +1668,7 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertIn("`03-ords/001-module.sql`", report_text)
 
     def test_app_descriptor_validated_via_publish_app_describe_during_preflight(self) -> None:
-        self.assertEqual(self._run_cli(["new", "app-desc-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "app-desc-rel", *NEW_ARGS])[0], 0)
         bundle = self.root / "releases" / "app-desc-rel"
         (bundle / "01-ddl" / "001-t.sql").write_text("CREATE TABLE APP_DESC_T (ID NUMBER);\n", encoding="utf-8", newline="\n")
         manifest = {
@@ -1741,7 +1758,7 @@ class ReleaseBundleTests(unittest.TestCase):
                 shutil.copy2(src, self.scripts_dir / name)
         shutil.copy2(repo_root / "template-manifest.json", self.root / "template-manifest.json")
 
-        self.assertEqual(self._run_cli(["new", "real-desc-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "real-desc-rel", *NEW_ARGS])[0], 0)
         bundle = self.root / "releases" / "real-desc-rel"
         (bundle / "01-ddl" / "001-t.sql").write_text("CREATE TABLE REAL_DESC_T (ID NUMBER);\n", encoding="utf-8", newline="\n")
         manifest = {
@@ -1795,7 +1812,7 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertEqual(code, 0, out + err)
 
     def test_p1_1_rejects_nested_sqlcl_directives_allows_comments_strings_and_start_with(self) -> None:
-        self.assertEqual(self._run_cli(["new", "nested-dir-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "nested-dir-rel", *NEW_ARGS])[0], 0)
         bundle = self.root / "releases" / "nested-dir-rel"
         safe_sql = (
             "-- @author comment\n"
@@ -1842,7 +1859,7 @@ class ReleaseBundleTests(unittest.TestCase):
         subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=self.root, stdin=subprocess.DEVNULL, check=True, capture_output=True)
         (self.root / ".gitignore").write_text("*.ignored\nscratch/\n", encoding="utf-8", newline="\n")
 
-        self.assertEqual(self._run_cli(["new", "prod-app-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "prod-app-rel", *NEW_ARGS])[0], 0)
         bundle = self.root / "releases" / "prod-app-rel"
         (bundle / "01-ddl" / "001-t.sql").write_text("CREATE TABLE PROD_T (ID NUMBER);\n", encoding="utf-8", newline="\n")
         manifest = {
@@ -1991,7 +2008,7 @@ class ReleaseBundleTests(unittest.TestCase):
         }
         self._write_state(state)
 
-        self.assertEqual(self._run_cli(["new", "mapped-ddl-rel"], environ=mapped_env)[0], 0)
+        self.assertEqual(self._run_cli(["new", "mapped-ddl-rel", *NEW_ARGS], environ=mapped_env)[0], 0)
         code, _, err = self._run_cli([
             "collect", "mapped-ddl-rel", "--from", "dev", "--schema", "DEV_OWNER",
             "--object", "VIEW:ORDERS_V", "--mode", "new",
@@ -2055,7 +2072,7 @@ class ReleaseBundleTests(unittest.TestCase):
             },
         }
         self._write_state(base_multi_state)
-        self.assertEqual(self._run_cli(["new", "p13-rel"], environ=multi_env)[0], 0)
+        self.assertEqual(self._run_cli(["new", "p13-rel", *NEW_ARGS], environ=multi_env)[0], 0)
         bundle = self.root / "releases" / "p13-rel"
         (bundle / "01-ddl" / "001.sql").write_text("CREATE TABLE cust_t (id NUMBER);\n", encoding="utf-8", newline="\n")
         (bundle / "02-code" / "001.sql").write_text("CREATE OR REPLACE PACKAGE code_pkg AS PROCEDURE p; END code_pkg;\n/\n", encoding="utf-8", newline="\n")
@@ -2115,7 +2132,7 @@ class ReleaseBundleTests(unittest.TestCase):
 
     def test_p1_4_slug_lock_preflight_tag_check_checkout_lock_and_unique_paths(self) -> None:
         # sample.lock slug rejected
-        code, _, err = self._run_cli(["new", "sample.lock"])
+        code, _, err = self._run_cli(["new", "sample.lock", *NEW_ARGS])
         self.assertEqual(code, 2)
         self.assertIn("invalid release slug", err)
 
@@ -2123,7 +2140,7 @@ class ReleaseBundleTests(unittest.TestCase):
         subprocess.run(["git", "init"], cwd=self.root, stdin=subprocess.DEVNULL, check=True, capture_output=True)
         subprocess.run(["git", "config", "user.name", "Test"], cwd=self.root, stdin=subprocess.DEVNULL, check=True, capture_output=True)
         subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=self.root, stdin=subprocess.DEVNULL, check=True, capture_output=True)
-        self.assertEqual(self._run_cli(["new", "tag-pre-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "tag-pre-rel", *NEW_ARGS])[0], 0)
         bundle = self.root / "releases" / "tag-pre-rel"
         (bundle / "01-ddl" / "001.sql").write_text("CREATE TABLE T (ID NUMBER);\n", encoding="utf-8", newline="\n")
         manifest = {
@@ -2164,7 +2181,7 @@ class ReleaseBundleTests(unittest.TestCase):
             "source": "PACKAGE ORDS_API_PKG AS PROCEDURE run_get; END ORDS_API_PKG;\n",
         }
         self._write_state(state)
-        self.assertEqual(self._run_cli(["new", "ords-skip-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "ords-skip-rel", *NEW_ARGS])[0], 0)
         bundle = self.root / "releases" / "ords-skip-rel"
         (bundle / "03-ords" / "001.sql").write_text("BEGIN NULL; END;\n/\n", encoding="utf-8", newline="\n")
         manifest = {
@@ -2193,7 +2210,7 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
 
     def test_p1_6_mode_new_write_session_race_guard_aborts_on_intervening_create(self) -> None:
-        self.assertEqual(self._run_cli(["new", "new-guard-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "new-guard-rel", *NEW_ARGS])[0], 0)
         bundle = self.root / "releases" / "new-guard-rel"
         (bundle / "02-code" / "new_pkg.sql").write_text(
             "CREATE OR REPLACE PACKAGE NEW_PKG AS PROCEDURE p; END NEW_PKG;\n/\n", encoding="utf-8", newline="\n"
@@ -2229,7 +2246,7 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
 
     def test_p2_1_missing_publish_app_sh_fails_preflight_without_fallback(self) -> None:
-        self.assertEqual(self._run_cli(["new", "no-pub-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "no-pub-rel", *NEW_ARGS])[0], 0)
         bundle = self.root / "releases" / "no-pub-rel"
         (bundle / "01-ddl" / "001.sql").write_text("CREATE TABLE T (ID NUMBER);\n", encoding="utf-8", newline="\n")
         manifest = {
@@ -2287,7 +2304,7 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertEqual("".join(live_chunks), release.normalize_source_for_hash(src))
 
     def test_p2_3_and_p2_4_and_p2_6_ddl_foreign_owner_case_collision_and_warnings(self) -> None:
-        self.assertEqual(self._run_cli(["new", "p2-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "p2-rel", *NEW_ARGS])[0], 0)
         bundle = self.root / "releases" / "p2-rel"
         (bundle / "01-ddl" / "001.sql").write_text("ALTER TABLE OTHER_SCHEMA.ORDERS ADD (X NUMBER);\n", encoding="utf-8", newline="\n")
         (bundle / "02-code" / "orders_pkg.sql").write_text("CREATE OR REPLACE " + DEV_PKG_SOURCE + "/\n", encoding="utf-8", newline="\n")
@@ -2383,7 +2400,7 @@ class ReleaseBundleTests(unittest.TestCase):
                 release._check_bundle_contents([s], [], step_texts={s.rel_file: sql})
 
     def test_unterminated_code_step_refused_before_any_sqlcl_session(self) -> None:
-        self.assertEqual(self._run_cli(["new", "noslash-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "noslash-rel", *NEW_ARGS])[0], 0)
         bundle = self.root / "releases" / "noslash-rel"
         (bundle / "02-code" / "orders_pkg_package_body.sql").write_text(
             "CREATE OR REPLACE " + DEV_PKG_SOURCE, encoding="utf-8", newline="\n"
@@ -2420,7 +2437,7 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertFalse((self.root / "scratch" / "backups").exists())
 
     def test_preflight_sqlcl_failure_in_run_preserves_log(self) -> None:
-        self.assertEqual(self._run_cli(["new", "pre-fail-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "pre-fail-rel", *NEW_ARGS])[0], 0)
         bundle = self.root / "releases" / "pre-fail-rel"
         (bundle / "01-ddl" / "001-t.sql").write_text("CREATE TABLE T (ID NUMBER);\n", encoding="utf-8", newline="\n")
         manifest = {
@@ -2535,7 +2552,7 @@ class ReleaseBundleTests(unittest.TestCase):
         state["envs"]["staging"]["objects"]["VIEW:ORDERS_V"] = {"source": "", "ddl": view_sql}
         self._write_state(state)
 
-        self.assertEqual(self._run_cli(["new", "preflight-filter-rel"])[0], 0)
+        self.assertEqual(self._run_cli(["new", "preflight-filter-rel", *NEW_ARGS])[0], 0)
         bundle = self.root / "releases" / "preflight-filter-rel"
         (bundle / "02-code" / "001-new.sql").write_text(
             "CREATE OR REPLACE PACKAGE NEW_PKG AS PROCEDURE p; END NEW_PKG;\n/\n",
@@ -2629,7 +2646,7 @@ class ReleaseBundleTests(unittest.TestCase):
 
     def _make_state_bundle(self, slug: str, *, code_mode: str = "replace", apps: list[int] | None = None,
                            base_sha: str | None = None) -> Path:
-        self.assertEqual(self._run_cli(["new", slug])[0], 0)
+        self.assertEqual(self._run_cli(["new", slug, *NEW_ARGS])[0], 0)
         bundle = self.root / "releases" / slug
         (bundle / "01-ddl" / "001-add-col.sql").write_text(
             "ALTER TABLE ORDERS ADD (NOTES VARCHAR2(50));\n", encoding="utf-8", newline="\n")

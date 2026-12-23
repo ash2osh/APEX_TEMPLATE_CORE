@@ -17,6 +17,7 @@ import hashlib
 import heapq
 import importlib
 import inspect
+import io
 import json
 import os
 import re
@@ -67,12 +68,17 @@ from .release_state import (
     write_state,
 )
 from .sqlcl_session import SqlclError, SqlclTimeout, bash_command, driver_epilogue, run_sqlcl
+from .release_fields import (
+    NEED_KEYS, Need, check_fields, environment_problem, parse_accepts_changes, parse_environments, parse_features,
+    parse_needs,
+)
 from .release_base import (
     BACKUP_OBJECT_TYPES, BundleStep, CODE_MODES, ENVIRONMENTS, INTERRUPTED_MESSAGE, PLSQL_CODE_TYPE_ANY_RE,
     PLSQL_CODE_TYPE_RE, PreflightResult, ROOT, ReleaseError, ReleaseUsageError, SCHEMA_VERSION, SECTION_DIRS,
     SHA256_RE, SLUG_RE, SQL_TOKEN_RE, SUPPORTED_OBJECT_TYPES, _DDL_IDENT_PART, _DDL_QUALIFIED_IDENT, _GIT_ENV_DROP,
     _SQL_COMMENT_RE, _TRIGGER_DISABLE_TAIL_RE, _TRIGGER_ENABLE_TAIL_RE, _acquire_release_lock,
-    _assert_no_symlinks_in_tree, _clean_ddl_ident, _extract_ddl_candidate_objects, _is_reparse_or_symlink,
+    _assert_no_symlinks_in_tree, _clean_ddl_ident, _extract_ddl_candidate_objects, _extract_ddl_created_objects,
+    _is_reparse_or_symlink,
     _normalize_object_spec, _parse_bundle_slug, _parse_json_object_bytes, _parse_step_objects, _read_json_object,
     _resolve_section_file, _safe_bundle_dir, _split_ddl_schema_obj, _sql_literal, _unique_run_id, _utc_now,
     _utc_stamp, _validate_schema_name, _validate_slug, _write_json_lf,
@@ -104,8 +110,11 @@ from .release_git import (
     _git_ignored_dir_paths, _git_ls_files, _git_ls_tree_blobs, _git_run, _is_git_repo, _load_pinned_prod_bundle,
     _resolve_and_materialize_prod_apps, _verify_prod_git_clean,
 )
+from .release_needs import (
+    _bundle_installs, _drop_warning, _render_needs_driver, _self_installed_needs, _test_needs,
+)
 from .release_gate import (
-    BundleGate, ORDER_FILE, _GateRefused, _after_names, _bundle_fingerprints, _bundle_gate, _bundle_is_closed,
+    BundleGate, ORDER_FILE, _GateRefused, _after_names, _blocked_supersede_chain, _bundle_fingerprints, _bundle_gate, _bundle_is_closed,
     _code_entry, _collect_step_items, _dependency_slugs, _latest_deployed_copy, _linked, _load_env_partial,
     _load_env_state, _load_other_bundles, _object_key, _order_header, _other_bundle_copies, _read_order_file,
     _same_object, _status_label, _supersede_hint, _superseded_json, _superseded_line, _topological_order,
@@ -154,6 +163,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_new = sub.add_parser("new", help="Create a new draft release bundle")
     p_new.add_argument("slug", help="Lowercase slug matching [a-z0-9][a-z0-9._-]*")
+    p_new.add_argument("--feature", action="append", default=[], help="Short text for a feature the folder holds (repeatable; required)")
+    p_new.add_argument("--environments", help="Comma list of dev, staging, prod: where the folder may run (required)")
+    p_new.add_argument(
+        "--developer-chose-new", action="store_true",
+        help="The developer saw the open folders and chose a new one; without it the folders are listed and nothing is created",
+    )
 
     p_collect = sub.add_parser("collect", help="Collect an object from an environment into 02-code/")
     p_collect.add_argument("bundle", help="Release slug or releases/<slug>")
@@ -226,6 +241,10 @@ def main(
     runner: Callable = run_sqlcl,
     app_deployer: Callable[[Path, int, str, str, Mapping[str, str]], None] = _invoke_app_deploy,
 ) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        # A feature or message may hold a character the console code page lacks (Windows): escape it, never fail.
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors="backslashreplace")
     parser = build_parser()
     args = parser.parse_args(argv)
     repo_root = (args.repo_root or ROOT).resolve()
@@ -233,7 +252,10 @@ def main(
         if args.subcommand == "list":
             return cmd_list(repo_root, args.format)
         if args.subcommand == "new":
-            return cmd_new(repo_root, args.slug)
+            return cmd_new(
+                repo_root, args.slug, features=args.feature, environments=args.environments,
+                developer_chose_new=args.developer_chose_new,
+            )
         if args.subcommand == "order":
             return cmd_order(repo_root, env=args.env, write=args.write, fmt=args.format)
         if args.subcommand == "status":

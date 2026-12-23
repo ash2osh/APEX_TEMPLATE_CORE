@@ -70,6 +70,13 @@ BACKUP_OBJECT_TYPES = {
 _DDL_IDENT_PART = r'(?:"[A-Za-z0-9_$#]+"|[A-Za-z][A-Za-z0-9_$#]*)'
 _DDL_QUALIFIED_IDENT = rf"({_DDL_IDENT_PART})(?:\s*\.\s*({_DDL_IDENT_PART}))?"
 _SQL_COMMENT_RE = re.compile(r"/\*.*?\*/|--[^\r\n]*", re.DOTALL)
+# A comment, a string (plain or q-quoted) or a quoted name. Matching strings too keeps '/*' and '--' inside them.
+_SQL_COMMENT_OR_STRING_RE = re.compile(
+    r"(?P<comment>/\*.*?\*/|--[^\r\n]*)"
+    r"|(?P<string>(?<![A-Za-z0-9_$#])[nN]?[qQ]'(?:\[.*?\]|\{.*?\}|\(.*?\)|<.*?>|(?P<mark>[^\s\[{(<]).*?(?P=mark))'|'(?:[^']|'')*')"
+    r'|"[^"]*"',
+    re.DOTALL,
+)
 SECTION_DIRS = (
     ("ddl", "01-ddl"),
     ("code", "02-code"),
@@ -145,6 +152,9 @@ class PreflightResult:
     superseded: list[BundleStep] = field(default_factory=list)
     gate_notes: list[str] = field(default_factory=list)
     duplicate_notes: list[str] = field(default_factory=list)
+    # warnings never refuse; needs holds one {"need", "found"} for each entry tested on the target
+    warnings: list[str] = field(default_factory=list)
+    needs: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _utc_now() -> str:
@@ -255,6 +265,11 @@ def _parse_step_objects(raw_objects: Any, *, label: str) -> tuple[tuple[str, str
     return tuple(parsed)
 
 
+def _strip_sql_comments(sql_text: str) -> str:
+    """The SQL text without its comments; a comment mark inside a string is text and stays."""
+    return _SQL_COMMENT_OR_STRING_RE.sub(lambda match: " " if match["comment"] else match[0], sql_text)
+
+
 def _clean_ddl_ident(raw: str | None) -> str | None:
     if not raw:
         return None
@@ -274,9 +289,22 @@ def _split_ddl_schema_obj(first: str, second: str | None, default_schema: str) -
     return schema, obj
 
 
+def _extract_ddl_created_objects(sql_text: str, default_schema: str) -> list[tuple[str, str, str]]:
+    """(schema, type, name) of every object the SQL text creates, also inside EXECUTE IMMEDIATE."""
+    created: list[tuple[str, str, str]] = []
+    for match in re.finditer(
+        rf"(?is)\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:FORCE|NOFORCE|EDITIONABLE|NONEDITIONABLE|UNIQUE|BITMAP|GLOBAL\s+TEMPORARY|PRIVATE)\s+)*(PACKAGE\s+BODY|TYPE\s+BODY|MATERIALIZED\s+VIEW|VIEW|TRIGGER|INDEX|SEQUENCE|SYNONYM|PROCEDURE|FUNCTION|PACKAGE|TYPE|TABLE)\s+(?:IF\s+NOT\s+EXISTS\s+)?{_DDL_QUALIFIED_IDENT}",
+        _strip_sql_comments(sql_text),
+    ):
+        split = _split_ddl_schema_obj(match.group(2), match.group(3), default_schema)
+        if split:
+            created.append((split[0], " ".join(match.group(1).upper().split()), split[1]))
+    return created
+
+
 def _extract_ddl_candidate_objects(sql_text: str, default_schema: str) -> list[tuple[str, str, str]]:
     """Extract candidate existing object references from 01-ddl/ SQL for pre-apply backup."""
-    cleaned = _SQL_COMMENT_RE.sub(" ", sql_text)
+    cleaned = _strip_sql_comments(sql_text)
     candidates: list[tuple[str, str, str]] = []
 
     def _add(schema: str, obj_type: str, obj_name: str) -> None:
@@ -302,14 +330,8 @@ def _extract_ddl_candidate_objects(sql_text: str, default_schema: str) -> list[t
         if split:
             _add(split[0], obj_type, split[1])
 
-    for match in re.finditer(
-        rf"(?is)\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:FORCE|NOFORCE|EDITIONABLE|NONEDITIONABLE|UNIQUE|BITMAP|GLOBAL\s+TEMPORARY|PRIVATE)\s+)*(PACKAGE\s+BODY|TYPE\s+BODY|MATERIALIZED\s+VIEW|VIEW|TRIGGER|INDEX|SEQUENCE|SYNONYM|PROCEDURE|FUNCTION|PACKAGE|TYPE|TABLE)\s+(?:IF\s+NOT\s+EXISTS\s+)?{_DDL_QUALIFIED_IDENT}",
-        cleaned,
-    ):
-        obj_type = " ".join(match.group(1).upper().split())
-        split = _split_ddl_schema_obj(match.group(2), match.group(3), default_schema)
-        if split:
-            _add(split[0], obj_type, split[1])
+    for item in _extract_ddl_created_objects(sql_text, default_schema):
+        _add(*item)
 
     for match in re.finditer(
         rf"(?is)\bGRANT\s+([^;]+?)\s+ON\s+(?!DIRECTORY\b){_DDL_QUALIFIED_IDENT}\s+TO\b",
