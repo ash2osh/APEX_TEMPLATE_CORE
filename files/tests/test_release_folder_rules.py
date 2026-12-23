@@ -5,10 +5,16 @@ Uses the fake SQLcl of test_release.py and the bundle helpers of test_release_su
 
 from __future__ import annotations
 
+import contextlib
+import io
+import os
 import unittest
 from typing import Any
+from unittest import mock
 
 import _test_subprocess_safety  # noqa: F401
+import fake_sqlcl
+import test_release as tr
 import test_release_supersede_order as so
 
 from scripts import release, release_fields, release_needs
@@ -223,6 +229,100 @@ class NeedsTests(_RulesCase):
         self.assertEqual(code, 1)
         self.assertIn("APP_LOGIN", out.split("FAILURES:")[1])  # the login that could not see it
 
+    def test_needs_are_tested_on_production_too(self) -> None:
+        self._needing(COLUMN_NEED)
+        code, out, _ = self._run_cli(["check", "rel-a", "--env", "prod"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("APP_CODE.ORDERS.PAYMENT_METHOD does not exist on prod", out)
+        self._env_state("prod", needsPresent=ALL_PRESENT)
+        self.assertEqual(self._run_cli(["check", "rel-a", "--env", "prod"])[0], 0)
+
+    def test_text_in_a_message_is_not_something_the_bundle_installs(self) -> None:
+        self._needing(OBJECT_NEED, COLUMN_NEED)
+        self._env_state("staging", needsPresent=ALL_PRESENT)
+        for text in (
+            "BEGIN RAISE_APPLICATION_ERROR(-20001, 'did not create table ORDERS yet'); END;\n/\n",
+            "BEGIN RAISE_APPLICATION_ERROR(-20001, 'Create table orders first'); END;\n/\n",
+            "COMMENT ON TABLE t1 IS 'alter table orders add payment_method';\n",
+            "BEGIN DBMS_OUTPUT.PUT_LINE(q'[create table orders]'); END;\n/\n",
+        ):
+            with self.subTest(text=text):
+                self._ddl("rel-a", {"001.sql": text})
+                code, out, err = self._run_cli(["check", "rel-a", "--env", "staging"])
+                self.assertEqual(code, 0, out + err)
+
+    def test_dynamic_sql_still_counts_as_installed(self) -> None:
+        self._needing(OBJECT_NEED)
+        for text in (
+            "BEGIN EXECUTE IMMEDIATE q'[CREATE TABLE orders (id NUMBER)]'; END;\n/\n",
+            "DECLARE\n  v VARCHAR2(99) := 'create table orders (id number)';\nBEGIN\n  EXECUTE IMMEDIATE v;\nEND;\n/\n",
+            "INSERT INTO cfg VALUES ('/*'); CREATE TABLE orders (id NUMBER); /* end */\nSELECT 1 FROM dual;\n",
+        ):
+            with self.subTest(text=text):
+                self._ddl("rel-a", {"001.sql": text})
+                code, out, _ = self._run_cli(["check", "rel-a", "--env", "staging"])
+                self.assertEqual(code, 1, out)
+                self.assertIn("this bundle installs itself", out)
+
+    def test_drop_next_to_comment_marks_in_strings_still_warns(self) -> None:
+        self._bundle("rel-a", [so.PKG_A])
+        for text in (
+            "INSERT INTO cfg VALUES ('/*');\nDROP TABLE old_t;\nUPDATE cfg SET v = '*/';\n",
+            "UPDATE cfg SET v = '--'; DROP TABLE old_t;\n",
+        ):
+            with self.subTest(text=text):
+                self._ddl("rel-a", {"001.sql": text})
+                self.assertIn("001.sql drops a table or package", self._run_cli(["check", "rel-a", "--env", "staging"])[1])
+
+    def test_drop_after_the_unit_in_a_code_file_warns_and_one_inside_the_unit_does_not(self) -> None:
+        self._bundle("rel-a", [("a.sql", "PKG_A", so.PKG_A[2] + "DROP PACKAGE old_pkg;\n")])
+        self.assertIn("02-code/a.sql drops a table or package", self._run_cli(["check", "rel-a", "--env", "staging"])[1])
+        inside = so.PKG_A[2].replace("BEGIN RETURN 1;", "BEGIN EXECUTE IMMEDIATE 'DROP TABLE tmp_t'; RETURN 1;")
+        self.assertIn("DROP TABLE", inside)
+        self._bundle("rel-a", [("a.sql", "PKG_A", inside)])
+        self.assertNotIn("drops a table", self._run_cli(["check", "rel-a", "--env", "staging"])[1])
+
+    def _two_logins(self, other: dict[str, Any]) -> dict[str, str]:
+        """A staging profile that also lists OTHER_APP, reached through its own login."""
+        state = self._read_state()
+        base = state["envs"]["staging"]
+        state["connMap"]["other_conn"] = "other"
+        state["envs"]["other"] = {**base, "identity": {**base["identity"], "session_user": "OTHER_APP", "current_schema": "OTHER_APP", **other}}
+        self._write_state(state)
+        return {"STAGING_SCHEMA": "APP_CODE,OTHER_APP", "STAGING_SQLCL_CONNECTION": "stage_conn,other_conn",
+                "STAGING_EXPECTED_USER": "APP_LOGIN,OTHER_APP"}
+
+    def test_a_need_is_read_with_the_login_of_its_schema_on_the_same_database(self) -> None:
+        self._needing({**OBJECT_NEED, "schema": "OTHER_APP"})
+        with mock.patch.dict(tr.BASE_ENV, self._two_logins({})):
+            state = self._read_state()
+            state["envs"]["other"]["needsPresent"] = ["object OTHER_APP.ORDERS (TABLE)"]
+            self._write_state(state)
+            code, out, err = self._run_cli(["check", "rel-a", "--env", "staging"])
+        self.assertEqual(code, 0, out + err)
+        with mock.patch.dict(tr.BASE_ENV, self._two_logins({"db_unique_name": "ANOTHER_DB"})):
+            code, out, err = self._run_cli(["check", "rel-a", "--env", "staging"])
+        self.assertEqual(code, 1)
+        self.assertIn("ANOTHER_DB", err)
+
+    def test_a_query_runs_in_its_own_schema(self) -> None:
+        target = Target("staging", "stage_conn", "APP_LOGIN", "APP_CODE", "staging")
+        needs = release_fields.parse_needs({"needs": [{**QUERY_NEED, "schema": "OTHER_APP"}, QUERY_NEED]}, ["APP_CODE"])
+        sql = release_needs._render_needs_driver(target, [(0, needs[0], "OTHER_APP"), (1, needs[1], "APP_CODE")])
+        first, second = sql.split("-- RELEASE_NEED 1 ")
+        to_other = first.index("'ALTER SESSION SET CURRENT_SCHEMA = OTHER_APP'")
+        self.assertLess(to_other, first.index("SELECT COUNT(*) FROM ('"))
+        self.assertGreater(first.rindex("'ALTER SESSION SET CURRENT_SCHEMA = APP_CODE'"), first.index("WHEN OTHERS"))
+        self.assertNotIn("OTHER_APP", second)
+
+    def test_a_line_that_ends_in_a_hyphen_is_not_joined_to_the_next_one(self) -> None:
+        target = Target("staging", "stage_conn", "APP_LOGIN", "APP_CODE", "staging")
+        need = {**QUERY_NEED, "sql": "SELECT 1 FROM orders o WHERE o.total -\n o.paid > 0", "message": "x" * 5000 + " -"}
+        parsed = release_fields.parse_needs({"needs": [need]}, ["APP_CODE"])
+        sql = release_needs._render_needs_driver(target, [(0, parsed[0], "APP_CODE")])
+        self.assertFalse([line for line in sql.split("\n") if line.rstrip().endswith("-")])
+        self.assertLess(max(map(len, sql.split("\n"))), 2400)
+
     def test_the_needs_driver_only_reads(self) -> None:
         target = Target("staging", "stage_conn", "APP_LOGIN", "STAGE_OWNER", "staging")
         needs = release_fields.parse_needs({"needs": [COLUMN_NEED, OBJECT_NEED, ROUTINE_NEED, QUERY_NEED]}, ["APP_CODE"])
@@ -311,6 +411,19 @@ class EnvironmentTests(_RulesCase):
         self.assertIn("releases/rel-3/02-code/b3.sql", err)
         self.assertEqual(self._run_cli(["check", "rel-1", "--env", "dev"])[0], 0)
 
+    def test_superseded_by_a_bundle_that_lists_prod_without_staging_is_refused_on_prod(self) -> None:
+        self._bundle("rel-old", [so.PKG_A, so.PKG_B])
+        self._bundle("rel-new", [so.PKG_B2])
+        self._link("rel-old", "b.sql", "rel-new", "b2.sql")
+        self._set("rel-new", environments=["dev", "prod"])
+        code, out, _ = self._run_cli(["check", "rel-old", "--env", "prod"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("releases/rel-old/02-code/b.sql", out)
+        self.assertIn("releases/rel-new/02-code/b2.sql", out)
+        self.assertIn('without "staging"', out)
+        payload = self._json(["order", "--env", "prod"])
+        self.assertEqual(([r["slug"] for r in payload["order"]], payload["mayNotRun"]), (["rel-old"], ["rel-new"]))
+
     def test_a_broken_or_circular_chain_is_refused(self) -> None:
         self._chain()
         self._set_link("rel-2", "b2.sql", "supersededBy", {"bundle": "rel-gone", "file": "02-code/x.sql"})
@@ -388,6 +501,32 @@ class FeatureTests(_RulesCase):
                 code, _, err = self._run_cli(["check", "rel-a", "--env", "dev"])
                 self.assertEqual(code, 1)
                 self.assertIn(f"'{field}'", err)
+
+    def test_a_bad_field_in_a_deployed_bundle_does_not_switch_off_its_protection(self) -> None:
+        self._bundle("rel-old", [so.PKG_B2], status="deployed")
+        self._bundle("rel-a", [so.PKG_B])
+        self.assertEqual(self._run_cli(["check", "rel-a", "--env", "dev"])[0], 1)
+        for field, value in (("features", "Orders"), ("environments", []), ("needs", {}), ("acceptsChanges", "no")):
+            with self.subTest(field=field):
+                self._bundle("rel-old", [so.PKG_B2], status="deployed")
+                self._set("rel-old", **{field: value})
+                code, out, _ = self._run_cli(["check", "rel-a", "--env", "dev"])
+                self.assertEqual(code, 1, out)
+                self.assertIn("releases/rel-old", out.split("FAILURES:")[1])
+
+    def test_text_the_console_cannot_show_does_not_stop_the_command(self) -> None:
+        self._bundle("rel-a", [so.PKG_A])
+        self._set("rel-a", features=["Orders \u2192 \u0637\u0644\u0628"])
+        raw = io.BytesIO()
+        out = io.TextIOWrapper(raw, encoding="cp1252")
+        with (
+            mock.patch.dict(os.environ, fake_sqlcl.environment(self.bin_dir, SQLCL_PERSISTENT_SESSIONS="0")),
+            contextlib.redirect_stdout(out),
+        ):
+            code = release.main(["--repo-root", str(self.root), "list"], environ=dict(tr.BASE_ENV))
+            out.flush()
+        self.assertEqual(code, 0)
+        self.assertIn(rb"Orders \u2192", raw.getvalue())
 
     def test_collect_refuses_a_closed_folder_and_fills_an_open_one(self) -> None:
         self._bundle("rel-a", [])

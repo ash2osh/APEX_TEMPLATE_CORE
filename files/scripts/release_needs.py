@@ -13,7 +13,7 @@ from typing import Any
 from .db_targets import Target, TargetResolutionError, resolve_target
 from .read_only_query import function_hits_query
 from .release_base import (
-    BundleStep, ReleaseError, _DDL_IDENT_PART, _DDL_QUALIFIED_IDENT, _SQL_COMMENT_RE, _clean_ddl_ident,
+    BundleStep, ReleaseError, _DDL_IDENT_PART, _DDL_QUALIFIED_IDENT, _SQL_COMMENT_OR_STRING_RE, _clean_ddl_ident,
     _extract_ddl_created_objects, _split_ddl_schema_obj, _sql_literal,
 )
 from .release_fields import Need
@@ -31,9 +31,29 @@ _RENAME_COLUMN_RE = re.compile(
 )
 _NOT_A_COLUMN = {"CONSTRAINT", "PRIMARY", "UNIQUE", "FOREIGN", "CHECK", "SUPPLEMENTAL", "PARTITION", "SUBPARTITION", "PERIOD"}
 _RELATION_TYPES = ("TABLE", "VIEW", "MATERIALIZED VIEW")
+# A string holds SQL when it begins like a statement and is not the text of a message or a comment.
+_SQL_STRING_RE = re.compile(r"(?is)\A(?:N?Q'.|N?')\s*(?:CREATE|ALTER|DROP|BEGIN|DECLARE)\b")
+_MESSAGE_CONTEXT_RE = re.compile(r"(?i)(?:\bIS|\bPUT(?:_LINE)?\s*\(|\bRAISE_APPLICATION_ERROR\s*\([^,()]*,)\s*\Z")
+_LABEL_IN_DRIVER = 200  # characters of a need's label in the driver's marker line
 
 
 # --- Offline rules ------------------------------------------------------------
+
+
+def _statement_text(sql_text: str, *, dynamic: bool = True) -> str:
+    """The SQL text without comments and strings; with dynamic, strings that hold a statement stay."""
+
+    def replace(match: re.Match[str]) -> str:
+        if match["comment"]:
+            return " "
+        if match["string"] is None:
+            return match[0]  # a quoted name
+        before = sql_text[max(0, match.start() - 200):match.start()]
+        if dynamic and _SQL_STRING_RE.match(match[0]) and not _MESSAGE_CONTEXT_RE.search(before):
+            return match[0]
+        return "' '"
+
+    return _SQL_COMMENT_OR_STRING_RE.sub(replace, sql_text)
 
 
 def _added_column_names(body: str) -> list[str]:
@@ -73,10 +93,9 @@ def _bundle_installs(
             objects.setdefault((step.schema, step.object_type, step.object_name), step.rel_file)
         if step.section == "code":
             continue
-        text = _step_text(step, step_texts)
-        for key in _extract_ddl_created_objects(text, step.schema):
+        cleaned = _statement_text(_step_text(step, step_texts))
+        for key in _extract_ddl_created_objects(cleaned, step.schema):
             objects.setdefault(key, step.rel_file)
-        cleaned = _SQL_COMMENT_RE.sub(" ", text)
         found = [(match, _added_column_names(match.group(3))) for match in _ADD_COLUMN_RE.finditer(cleaned)]
         found += [(match, [_clean_ddl_ident(match.group(3)) or ""]) for match in _RENAME_COLUMN_RE.finditer(cleaned)]
         for match, names in found:
@@ -118,9 +137,11 @@ def _drop_warning(
 ) -> list[str]:
     if needs:
         return []
+    # A code file is scanned for a DROP statement next to its unit, not for dynamic SQL its unit may run one day.
     files = [
         step.rel_file for step in steps
-        if step.section in {"ddl", "ords"} and _DROP_RE.search(_SQL_COMMENT_RE.sub(" ", _step_text(step, step_texts)))
+        if step.section != "verify"
+        and _DROP_RE.search(_statement_text(_step_text(step, step_texts), dynamic=step.section != "code"))
     ]
     if not files:
         return []
@@ -155,22 +176,28 @@ def _count_lines(source: str, conditions: Sequence[tuple[str, str]]) -> list[str
     ]
 
 
-def _query_lines(sql: str) -> list[str]:
-    """Run one validated query; a query that fails counts as missing, so the other needs are still tested."""
-    run = [f"      l_sql := l_sql || {_sql_literal(sql[start:start + 1000])};" for start in range(0, len(sql), 1000)]
+def _query_lines(sql: str, owner: str, session_schema: str) -> list[str]:
+    """Run one validated query in its owner's schema; a query that fails counts as missing, so the others still run."""
+    run: list[str] = []
+    for line in sql.split("\n"):
+        # One literal for each source line: SQLcl joins a line that ends in a hyphen to the next one.
+        run += [f"      l_sql := l_sql || {_sql_literal(line[at:at + 1000])};" for at in range(0, len(line), 1000)]
+        run.append("      l_sql := l_sql || CHR(10);")
     run += [
         "      EXECUTE IMMEDIATE 'SELECT COUNT(*) FROM (' || l_sql || ') WHERE ROWNUM = 1' INTO l_count;",
         "      l_item.put('found', l_count > 0);",
     ]
     hits = function_hits_query(sql)
     lines = ["  BEGIN", "    l_sql := NULL;", "    l_names := NULL;"]
+    if owner != session_schema:
+        lines.append(f"    EXECUTE IMMEDIATE 'ALTER SESSION SET CURRENT_SCHEMA = {owner}';")
     if hits:
         lines += [
             "    FOR r IN (SELECT n FROM (", hits, "    )) LOOP",
             "      l_names := SUBSTR(l_names || ' ' || r.n, 1, 1000);",
             "    END LOOP;",
         ]
-    return lines + [
+    lines += [
         "    IF l_names IS NOT NULL THEN",
         "      l_item.put('found', FALSE);",
         "      l_item.put('error', 'the query names a database function:' || l_names);",
@@ -182,6 +209,9 @@ def _query_lines(sql: str) -> list[str]:
         "    l_item.put('error', SQLERRM);",
         "  END;",
     ]
+    if owner != session_schema:
+        lines.append(f"  EXECUTE IMMEDIATE 'ALTER SESSION SET CURRENT_SCHEMA = {session_schema}';")
+    return lines
 
 
 def _render_needs_driver(target: Target, items: Sequence[tuple[int, Need, str]]) -> str:
@@ -218,7 +248,7 @@ def _render_needs_driver(target: Target, items: Sequence[tuple[int, Need, str]])
     ]
     for index, need, owner in items:
         lines += [
-            f"  -- RELEASE_NEED {index} {need.label}",
+            f"  -- RELEASE_NEED {index} {need.label[:_LABEL_IN_DRIVER].rstrip(' -')}",
             "  l_item := JSON_OBJECT_T();",
             f"  l_item.put('index', {index});",
         ]
@@ -231,7 +261,7 @@ def _render_needs_driver(target: Target, items: Sequence[tuple[int, Need, str]])
                 ("owner", owner), ("object_type", "PACKAGE"), ("object_name", need.names[0]), ("procedure_name", need.names[1]),
             ))
         else:
-            lines += _query_lines(need.sql)
+            lines += _query_lines(need.sql, owner, target.schema)
         lines.append("  l_items.append(l_item);")
     lines += [
         "  l_payload.put('needs', l_items);",

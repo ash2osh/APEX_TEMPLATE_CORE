@@ -18,7 +18,7 @@ from .release_state import StateError, app_dir_conflict, app_source_sha256, load
 from .release_base import (
     BundleStep, ReleaseError, ReleaseUsageError, SCHEMA_VERSION, _extract_ddl_candidate_objects, _validate_slug,
 )
-from .release_fields import environment_problem, parse_environments
+from .release_fields import check_fields, environment_problem, parse_environments
 from .release_manifest import _find_explicit_create_owners, _load_and_validate_manifest, _step_text
 
 
@@ -154,6 +154,15 @@ def _load_other_bundles(
     return loaded, unreadable
 
 
+def _has_bad_field(manifest: Mapping[str, Any]) -> bool:
+    """Whether needs, environments, features or acceptsChanges is what makes this release.json unreadable."""
+    try:
+        check_fields(manifest, ["ANY_SCHEMA"])
+    except ReleaseError:
+        return True
+    return False
+
+
 def _code_entry(loaded: Mapping[str, tuple[dict[str, Any], list[BundleStep]]], bundle: str, rel: str) -> BundleStep | None:
     entry = loaded.get(bundle)
     if entry is None:
@@ -206,13 +215,13 @@ def _blocked_supersede_chain(
                 return None  # the link check of this bundle reports it
             reason = f"releases/{bundle}/release.json is unreadable" if bundle in unreadable else f"{newer_file} does not exist"
             return f"{mine} is superseded through a chain of links that is broken: {reason}"
-        allowed = parse_environments(loaded[bundle][0])
-        if env not in allowed:
+        problem = environment_problem(bundle, loaded[bundle][0], env)
+        if problem is not None:
             return (
-                f"{mine} is superseded by {newer_file}, but {bundle} may not run on {env} (environments: "
-                f"{', '.join(allowed)}), so nothing would install {step.schema}.{step.object_name} ({step.object_type}) "
-                f'there. Add "{env}" to environments in releases/{bundle}/release.json, or remove the '
-                "supersedes/supersededBy links so that this bundle installs its own copy"
+                f"{mine} is superseded by {newer_file}, but {problem}. Nothing would install "
+                f"{step.schema}.{step.object_name} ({step.object_type}) on {env}. Correct environments in "
+                f"releases/{bundle}/release.json, or remove the supersedes/supersededBy links so that this bundle "
+                "installs its own copy"
             )
         link = entry.superseded_by
     return None
@@ -434,7 +443,8 @@ def _bundle_gate(
         except (OSError, UnicodeDecodeError, ValueError) as exc:
             gate.failures.append(f"releases/{name}/release.json cannot be parsed, so it cannot be checked for duplicates: {exc}")
             continue
-        if not isinstance(raw, dict) or raw.get("status") == "deployed":
+        # A deployed bundle with a bad field still protects what it deployed (4b), so it is not left out here.
+        if not isinstance(raw, dict) or (raw.get("status") == "deployed" and not _has_bad_field(raw)):
             continue
         for entry in raw.get("code") or []:
             if not isinstance(entry, dict):
@@ -614,7 +624,7 @@ def cmd_order(repo_root: Path, *, env: str | None, write: bool, fmt: str) -> int
     for name in order:
         manifest, steps = loaded[name]
         environments = parse_environments(manifest)
-        if env is not None and env not in environments:
+        if env is not None and environment_problem(name, manifest, env) is not None:
             may_not_run.append(name)
             continue
         if env is None:

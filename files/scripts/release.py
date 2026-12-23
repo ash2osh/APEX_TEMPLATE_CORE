@@ -17,6 +17,7 @@ import hashlib
 import heapq
 import importlib
 import inspect
+import io
 import json
 import os
 import re
@@ -240,6 +241,10 @@ def main(
     runner: Callable = run_sqlcl,
     app_deployer: Callable[[Path, int, str, str, Mapping[str, str]], None] = _invoke_app_deploy,
 ) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        # A feature or message may hold a character the console code page lacks (Windows): escape it, never fail.
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors="backslashreplace")
     parser = build_parser()
     args = parser.parse_args(argv)
     repo_root = (args.repo_root or ROOT).resolve()
