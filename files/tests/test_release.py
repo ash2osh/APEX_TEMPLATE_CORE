@@ -255,6 +255,9 @@ if "RELEASE_RECOMPILE_DONE" in driver:
     _check_identity_guards()
     # Objects named in recompileFixes become valid; every other invalid object stays invalid.
     fixes = env_state.get("recompileFixes", [])
+    if env_state.get("failRecompile"):
+        print("ORA-04021: timeout occurred while waiting to lock object")
+        sys.exit(1)
     # recompileErrors: Oracle's error for a statement that fails, printed the way the driver prints it (index, message).
     for match in re.finditer(r"recompile\((\d+), '(.*)'\);", driver):
         for name, message in env_state.get("recompileErrors", {}).items():
@@ -2958,6 +2961,21 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertIn("PACKAGE BODY CALLER_PKG (still invalid after a recompile; Oracle: ORA-01031: insufficient privileges)", err)
         self.assertNotIn("SQLcl reported", err)
+
+    def test_failed_recompile_session_still_reports_the_new_invalid_objects(self) -> None:
+        # ASHARIF 2026-12-23: the figures are filled before the recompile session starts, so its failure does not print 0
+        self._make_two_ddl_bundle("report-rel")
+        state = self._read_state()
+        state["envs"]["staging"].update(
+            beforeInvalids=[], afterInvalids=[{"objectType": "PACKAGE BODY", "objectName": "CALLER_PKG"}],
+            recompileFixes=["CALLER_PKG"], failRecompile=True)
+        state["calls"] = []
+        self._write_state(state)
+        code, out, err = self._stage("report-rel")
+        self.assertEqual(code, 1, err)
+        report = Path(re.search(r"Report:\s*(.+\.md)", out + err).group(1).strip()).read_text(encoding="utf-8")
+        self.assertIn("after_invalid=1, new_invalid=1", report)
+        self.assertNotIn("after_invalid=0, new_invalid=0", report)
 
     def test_recompile_driver_guards_the_target_and_quotes_names(self) -> None:
         target = release.Target("staging", "stage_conn", "APP_LOGIN", "APP_CODE", "staging")

@@ -377,7 +377,11 @@ def _recompile_and_check(
     already invalid before the run are never touched, and an object that does not compile still refuses the run.
     """
     _say(f"  Checking {schema}: compile errors and new invalid objects")
-    stale = sorted(_invalid_set(post_payload.get("invalids") or []) - ctx.before_invalids[schema])
+    after_set = _invalid_set(post_payload.get("invalids") or [])
+    stale = sorted(after_set - ctx.before_invalids[schema])
+    # ASHARIF 2026-12-23: the figures are set before the recompile session, so a failure in it does not report 0
+    ctx.after_invalids[schema] = after_set
+    ctx.new_invalids[schema] = stale
     # Only the types the recompile statements cover are tried; the others are never named as recompiled.
     tried = _recompile_targets(stale)
     if tried and not post_payload.get("errors"):
