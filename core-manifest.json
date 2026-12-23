@@ -276,7 +276,7 @@
     },
     {
       "path": "scripts/release_drivers.py",
-      "sha256": "4749a8f1c06d2903678a174a8730d32f9c4c04b79f2590930bdc89cccc8156f1",
+      "sha256": "f0d94d57b62a182470515e8e956cbe3827267e103442feaf1fb6a3767eb7bb9d",
       "executable": false
     },
     {
@@ -306,7 +306,7 @@
     },
     {
       "path": "scripts/release_run.py",
-      "sha256": "52aab38c7722d9bec0e7942730f6bd48cd1dcd43045b38333bc534dbccfe83bf",
+      "sha256": "108f9864f2144fc0294ae8db8b8b6945cd2f6dabdfe43c40c91ac168ad175c10",
       "executable": false
     },
     {
@@ -771,7 +771,7 @@
     },
     {
       "path": "tests/test_release.py",
-      "sha256": "11dd79949197245ee89c3ad37a2dab59f5724ccce1640f8d542cb7d4ffff9a93",
+      "sha256": "591a961c7e668d9943d6c26f1d93619272f86f53003edd1242506d93d2767939",
       "executable": false
     },
     {

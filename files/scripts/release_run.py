@@ -28,8 +28,8 @@ from .release_session import (
 from .release_git import _git_create_release_tag, _git_head_sha, _verify_prod_git_clean
 from .release_preflight import _plan_lines, _preflight_bundle
 from .release_drivers import (
-    _invalid_set, _render_apply_driver, _render_batch_apply_driver, _render_before_invalids_driver,
-    _render_post_apply_driver, _render_recompile_driver, _render_verify_driver,
+    _invalid_set, _recompile_errors, _recompile_targets, _render_apply_driver, _render_batch_apply_driver,
+    _render_before_invalids_driver, _render_post_apply_driver, _render_recompile_driver, _render_verify_driver,
 )
 from .release_record import _call_app_deployer, _capture_live_hashes, _invoke_app_deploy, _record_run_state
 
@@ -81,6 +81,8 @@ class RunContext:
     after_invalids: dict[str, set[tuple[str, str]]] = field(default_factory=dict)
     new_invalids: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     recompiled: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+    # ASHARIF 2026-12-23: objects the recompile tried and left invalid, with Oracle's last error (may be empty)
+    recompile_failed: dict[str, dict[tuple[str, str], str]] = field(default_factory=dict)
     warnings_by_schema: dict[str, list[Mapping[str, Any]]] = field(default_factory=dict)
     timings: dict[str, float] = field(default_factory=dict)
     completed_phases: list[str] = field(default_factory=list)
@@ -281,6 +283,15 @@ def _phase_backup(ctx: RunContext) -> None:
         ctx.timings["backup"] = round(time.monotonic() - t1, 3)
 
 
+def _describe_new_invalid(item: tuple[str, str], failed: Mapping[tuple[str, str], str]) -> str:
+    """Describe one new invalid object: TYPE NAME, tagged when the recompile tried it and it stayed invalid."""
+    text = f"{item[0]} {item[1]}"
+    if item not in failed:
+        return text
+    reason = f"; Oracle: {failed[item]}" if failed[item] else ""
+    return f"{text} (still invalid after a recompile{reason})"
+
+
 def _check_post_apply(ctx: RunContext, schema: str, post_payload: Mapping[str, Any], schema_code_steps: Sequence[BundleStep]) -> None:
     """Refuse compile errors, new invalid objects and code objects that are missing or not VALID."""
     code_errors = post_payload.get("errors") or []
@@ -301,9 +312,9 @@ def _check_post_apply(ctx: RunContext, schema: str, post_payload: Mapping[str, A
     ctx.after_invalids[schema] = after_set
     ctx.new_invalids[schema] = delta
     if delta:
-        names = ", ".join(f"{t} {n}" for t, n in delta)
-        tried = " (still invalid after a recompile)" if schema in ctx.recompiled else ""
-        raise ReleaseError(f"New invalid objects appeared in {schema}: {names}{tried}")
+        failed = ctx.recompile_failed.get(schema, {})
+        names = ", ".join(_describe_new_invalid(item, failed) for item in delta)
+        raise ReleaseError(f"New invalid objects appeared in {schema}: {names}")
 
     expected_map = {
         (str(item.get("objectType", "")).upper(), str(item.get("objectName", "")).upper()): str(
@@ -367,30 +378,33 @@ def _recompile_and_check(
     """
     _say(f"  Checking {schema}: compile errors and new invalid objects")
     stale = sorted(_invalid_set(post_payload.get("invalids") or []) - ctx.before_invalids[schema])
-    if stale and not post_payload.get("errors"):
+    # Only the types the recompile statements cover are tried; the others are never named as recompiled.
+    tried = _recompile_targets(stale)
+    if tried and not post_payload.get("errors"):
         driver_sql = _render_recompile_driver(
             ctx.targets[schema],
-            stale,
+            tried,
             confirm_target=ctx.confirm_target,
             preflight_con_name=ctx.identities[schema].get("con_name"),
         )
-        if driver_sql:
-            _say(f"  {schema}: recompiling {len(stale)} object(s) this run made invalid: "
-                 + ", ".join(f"{t} {n}" for t, n in stale))
-            output = _run_driver(
-                ctx.runner,
-                ctx.targets[schema],
-                ctx.tmp_path / f"recompile-{schema}",
-                "release-recompile.sql",
-                driver_sql,
-                phase="apply",
-                environ=ctx.values,
-            )
-            if "RELEASE_RECOMPILE_DONE" not in set(output.splitlines()):
-                raise ReleaseError(f"Recompile did not emit RELEASE_RECOMPILE_DONE for {schema}")
-            post_payload = _read_post_apply(ctx, schema, code_steps, "post-recompile")
-            still_invalid = _invalid_set(post_payload.get("invalids") or [])
-            ctx.recompiled[schema] = [item for item in stale if item not in still_invalid]
+        _say(f"  {schema}: recompiling {len(tried)} object(s) this run made invalid: "
+             + ", ".join(f"{t} {n}" for t, n in tried))
+        output = _run_driver(
+            ctx.runner,
+            ctx.targets[schema],
+            ctx.tmp_path / f"recompile-{schema}",
+            "release-recompile.sql",
+            driver_sql,
+            phase="apply",
+            environ=ctx.values,
+        )
+        if "RELEASE_RECOMPILE_DONE" not in set(output.splitlines()):
+            raise ReleaseError(f"Recompile did not emit RELEASE_RECOMPILE_DONE for {schema}")
+        errors = _recompile_errors(output, tried)
+        post_payload = _read_post_apply(ctx, schema, code_steps, "post-recompile")
+        still_invalid = _invalid_set(post_payload.get("invalids") or [])
+        ctx.recompiled[schema] = [item for item in tried if item not in still_invalid]
+        ctx.recompile_failed[schema] = {item: errors.get(item, "") for item in tried if item in still_invalid}
     _check_post_apply(ctx, schema, post_payload, code_steps)
     _say(f"  {schema}: no compile errors, no new invalid objects")
 

@@ -465,6 +465,11 @@ _RECOMPILE_SQL = {
 }
 
 
+# ASHARIF 2026-12-23: the objects the recompile statements cover, in order; other types are never tried.
+def _recompile_targets(objects: Sequence[tuple[str, str]]) -> list[tuple[str, str]]:
+    return [(obj_type, obj_name) for obj_type, obj_name in objects if obj_type in _RECOMPILE_SQL]
+
+
 def _render_recompile_driver(
     target: Target,
     objects: Sequence[tuple[str, str]],
@@ -474,34 +479,36 @@ def _render_recompile_driver(
 ) -> str:
     """Render the driver that recompiles the objects this run made invalid; "" when none of them can be recompiled.
 
-    Replacing a package spec marks its dependents INVALID until something compiles them. The statements ignore their
-    own errors on purpose: the post-apply check that follows decides whether an object is still invalid.
+    Replacing a package spec marks its dependents INVALID until something compiles them. A failing statement does not
+    stop the driver: the post-apply check that follows decides whether an object is still invalid, and Oracle's error
+    is printed as RELEASE_RECOMPILE_ERROR|<index>|<message> (see _recompile_errors).
     """
     def quoted(name: str) -> str:
         return '"' + name.replace('"', '""') + '"'
 
+    targets = _recompile_targets(objects)
+    if not targets:
+        return ""
     statements = [
         _RECOMPILE_SQL[obj_type].format(name=f"{quoted(target.schema)}.{quoted(obj_name)}")
-        for obj_type, obj_name in objects
-        if obj_type in _RECOMPILE_SQL
+        for obj_type, obj_name in targets
     ]
-    if not statements:
-        return ""
     lines = [RESTRICTED_DRIVER_MARKER, *_apply_session_prelude(target)]
     lines.extend(_target_identity_guard_lines(target, confirm_target=confirm_target, preflight_con_name=preflight_con_name))
     lines.extend([
         "SET DEFINE OFF",
         "DECLARE",
-        "  PROCEDURE recompile(p_sql IN VARCHAR2) IS",
+        "  PROCEDURE recompile(p_index IN PLS_INTEGER, p_sql IN VARCHAR2) IS",
         "  BEGIN",
         "    EXECUTE IMMEDIATE p_sql;",
         "  EXCEPTION WHEN OTHERS THEN",
-        "    NULL; -- still invalid: the check after this session reports it",
+        "    -- ASHARIF 2026-12-23: the line starts with RELEASE_, so the runner does not read Oracle's text as a SQLcl error",
+        "    DBMS_OUTPUT.PUT_LINE('RELEASE_RECOMPILE_ERROR|' || p_index || '|' || REPLACE(REPLACE(SQLERRM, CHR(10), ' '), CHR(13), ' '));",
         "  END;",
         "BEGIN",
         "  -- Two passes: compiling one object can invalidate another that was compiled before it.",
         "  FOR pass IN 1 .. 2 LOOP",
-        *(f"    recompile({_sql_literal(statement)});" for statement in statements),
+        *(f"    recompile({index}, {_sql_literal(statement)});" for index, statement in enumerate(statements)),
         "  END LOOP;",
         "END;",
         "/",
@@ -510,6 +517,17 @@ def _render_recompile_driver(
         "",
     ])
     return "\n".join(lines)
+
+
+def _recompile_errors(output: str, objects: Sequence[tuple[str, str]]) -> dict[tuple[str, str], str]:
+    """Oracle's last error message per object, from the RELEASE_RECOMPILE_ERROR lines of a recompile session."""
+    targets = _recompile_targets(objects)
+    errors: dict[tuple[str, str], str] = {}
+    for raw in output.splitlines():
+        parts = raw.strip().split("|", 2)
+        if len(parts) == 3 and parts[0] == "RELEASE_RECOMPILE_ERROR" and parts[1].isdigit() and int(parts[1]) < len(targets):
+            errors[targets[int(parts[1])]] = parts[2]
+    return errors
 
 
 def _render_verify_driver(

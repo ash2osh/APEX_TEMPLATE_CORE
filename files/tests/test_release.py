@@ -255,6 +255,11 @@ if "RELEASE_RECOMPILE_DONE" in driver:
     _check_identity_guards()
     # Objects named in recompileFixes become valid; every other invalid object stays invalid.
     fixes = env_state.get("recompileFixes", [])
+    # recompileErrors: Oracle's error for a statement that fails, printed the way the driver prints it (index, message).
+    for match in re.finditer(r"recompile\((\d+), '(.*)'\);", driver):
+        for name, message in env_state.get("recompileErrors", {}).items():
+            if f'"{name}"' in match.group(2):
+                print(f"RELEASE_RECOMPILE_ERROR|{match.group(1)}|{message}")
     env_state["afterInvalids"] = [o for o in env_state.get("afterInvalids", []) if o["objectName"] not in fixes]
     Path(state_path).write_text(json.dumps(state), encoding="utf-8")
     print("RELEASE_RECOMPILE_DONE")
@@ -2925,6 +2930,34 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(calls, [])
         self.assertIn("Compilation errors", err)
+
+    def test_run_names_only_the_object_types_it_tried_to_recompile(self) -> None:
+        # ASHARIF 2026-12-23: an XML SCHEMA the recompile cannot compile is neither "recompiled" nor "still invalid after a recompile"
+        self._make_two_ddl_bundle("untried-rel")
+        state = self._read_state()
+        state["envs"]["staging"].update(
+            beforeInvalids=[],
+            afterInvalids=[{"objectType": "PACKAGE BODY", "objectName": "CALLER_PKG"},
+                           {"objectType": "XML SCHEMA", "objectName": "S1"}],
+            recompileFixes=[])
+        state["calls"] = []
+        self._write_state(state)
+        code, out, err = self._stage("untried-rel")
+        self.assertEqual(code, 1, err)
+        self.assertIn("APP_CODE: PACKAGE BODY CALLER_PKG (still invalid after a recompile), XML SCHEMA S1", err)
+        self.assertIn("recompiling 1 object(s) this run made invalid: PACKAGE BODY CALLER_PKG", out)
+        calls = [c for c in self._read_state()["calls"] if c["driverName"] == "release-recompile.sql"]
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn('"S1"', calls[0]["driver"])
+
+    def test_recompile_failure_reports_oracles_reason_without_failing_the_session(self) -> None:
+        # ASHARIF 2026-12-23: Oracle's error is printed on a RELEASE_ line, so the runner does not read it as a SQLcl error
+        code, _, err, calls = self._run_with_stale(
+            "reason-rel", [], recompileErrors={"CALLER_PKG": "ORA-01031: insufficient privileges"})
+        self.assertEqual(code, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("PACKAGE BODY CALLER_PKG (still invalid after a recompile; Oracle: ORA-01031: insufficient privileges)", err)
+        self.assertNotIn("SQLcl reported", err)
 
     def test_recompile_driver_guards_the_target_and_quotes_names(self) -> None:
         target = release.Target("staging", "stage_conn", "APP_LOGIN", "APP_CODE", "staging")
