@@ -95,7 +95,7 @@ def _load_and_validate_manifest(
         raise ReleaseError(f"release.json slug {slug!r} does not match directory {expected_slug!r}")
     status = manifest.get("status")
     # ASHARIF 2026-11-25: 'staged' is set by a successful staging run (see release_state.py).
-    if status not in {"draft", "staged", "deployed"}:
+    if not isinstance(status, str) or status not in {"draft", "staged", "deployed"}:
         raise ReleaseError(f"release.json status must be 'draft', 'staged' or 'deployed', got {status!r}")
 
     declared_schemas: list[str] = []
@@ -179,7 +179,7 @@ def _load_and_validate_manifest(
                     )
                 if not isinstance(raw_name, str) or ORACLE_IDENTIFIER.fullmatch(raw_name) is None:
                     raise ReleaseError(f"release.json 'code[{idx}].objectName' is invalid: {raw_name!r}")
-                if mode not in CODE_MODES:
+                if not isinstance(mode, str) or mode not in CODE_MODES:
                     raise ReleaseError(f"release.json 'code[{idx}].mode' must be new, replace, or patch")
                 base_sha = entry.get("baseSha256")
                 if mode == "patch":
@@ -721,10 +721,9 @@ def _check_bundle_contents(
                 raise ReleaseError(f"missing commit-pinned content for {step.rel_file}")
             sql_text = step_texts[step.rel_file]
         else:
-            try:
-                sql_text = step.path.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
-                raise ReleaseError(f"cannot read {step.rel_file} as UTF-8: {exc}") from exc
+            sql_text = _step_text(step, None)
+        if sql_text.startswith("\ufeff"):
+            raise ReleaseError(f"{step.rel_file} starts with a byte order mark (BOM); save the file as UTF-8 without BOM")
         if PLSQL_CODE_TYPE_ANY_RE.search(sql_text):
             raise ReleaseError(
                 f"{step.rel_file} contains ALTER SESSION SET PLSQL_CODE_TYPE = INTERPRETED; "
@@ -758,4 +757,19 @@ def _step_text(step: BundleStep, step_texts: Mapping[str, str] | None) -> str:
         if step.rel_file not in step_texts:
             raise ReleaseError(f"missing commit-pinned content for {step.rel_file}")
         return step_texts[step.rel_file]
-    return step.path.read_text(encoding="utf-8")
+    try:
+        return step.path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        # The decoder of read_text counts from the start of a chunk, so look for the byte in the whole file.
+        raw = step.path.read_bytes()
+        try:
+            raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            line = raw.count(b"\n", 0, exc.start) + 1
+            raise ReleaseError(
+                f"cannot read {step.rel_file} as UTF-8: line {line} holds byte 0x{raw[exc.start]:02x}; "
+                "save the file as UTF-8 without BOM"
+            ) from None
+        raise
+    except OSError as exc:
+        raise ReleaseError(f"cannot read {step.rel_file}: {exc}") from exc

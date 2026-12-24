@@ -194,6 +194,21 @@ class ReleaseStateTests(unittest.TestCase):
         (app_dir / "pages" / "p1.apx").write_text("page2\n", encoding="utf-8")
         self.assertNotEqual(rs.app_source_sha256(self.root, 130), first)
 
+    def test_app_fingerprint_leaves_out_the_local_files_that_export_writes(self) -> None:
+        # export writes both files, Git ignores them, and production deploys the commit, which never holds them.
+        app_dir = self.root / "apps" / "APP_CODE" / "130"
+        (app_dir / "deployments").mkdir(parents=True)
+        (app_dir / "application.apx").write_text("app\n", encoding="utf-8")
+        (app_dir / "deployments" / "staging.json").write_text("{}\n", encoding="utf-8")
+        committed = rs.app_source_sha256(self.root, 130)
+        (app_dir / "apex-team-export.json").write_text('{"exportedAt": "1"}\n', encoding="utf-8")
+        (app_dir / "deployments" / "default.json").write_text("{}\n", encoding="utf-8")
+        self.assertEqual(rs.app_source_sha256(self.root, 130), committed)
+        # Only those two paths: the same names elsewhere, and any other file, still count.
+        (app_dir / "pages").mkdir()
+        (app_dir / "pages" / "default.json").write_text("{}\n", encoding="utf-8")
+        self.assertNotEqual(rs.app_source_sha256(self.root, 130), committed)
+
     # ASHARIF 2026-11-25: failed-run record for --resume
     def test_partial_record_round_trip_and_resume_split(self) -> None:
         bundle = self.root / "releases" / "rel"

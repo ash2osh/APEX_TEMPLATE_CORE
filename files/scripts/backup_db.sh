@@ -139,6 +139,8 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 mkdir -p "$STAGING_DIR/scripts"
+# The generated driver runs in the staging directory and calls this script for code with a source line over 4,000 bytes.
+cp -- "$REPO_ROOT/scripts/backup_db_long_lines.sql" "$STAGING_DIR/scripts/"
 
 # SQLcl builds a JLine console over its standard input at startup. Handed a
 # descriptor it cannot probe -- a pipe, or the Windows NUL device that

@@ -578,6 +578,60 @@ class SupersedeOrderTests(unittest.TestCase):
         code, out, err = self._run_cli(["check", "rel-new", "--env", "dev"])
         self.assertEqual(code, 0, out + err)
 
+    def _closed_dependency(self) -> None:
+        """rel-later needs rel-old, whose only step was replaced by rel-new, so rel-old has nothing to run."""
+        self._bundle("rel-old", [PKG_B])
+        self._bundle("rel-new", [PKG_B2])
+        self._link_example()
+        self._bundle("rel-later", [PKG_D], after=["rel-old"])
+
+    def test_after_a_closed_bundle_waits_for_the_bundle_that_replaced_it(self) -> None:
+        self._closed_dependency()
+        code, out, _ = self._run_cli(["check", "rel-later", "--env", "staging"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("rel-new must run on staging before rel-later (it replaces rel-old, which after names)", out)
+        self.assertNotIn("releases/rel-old/state/staging.json not found", out)
+        self.assertEqual(self._run_staging("rel-new")[0], 0)
+        code, out, err = self._run_cli(["check", "rel-later", "--env", "staging"])
+        self.assertEqual(code, 0, out + err)
+
+    def test_after_a_closed_bundle_is_met_when_it_ran_before_it_was_closed(self) -> None:
+        self._closed_dependency()
+        self._write_env_state("rel-old", "dev")
+        code, out, err = self._run_cli(["check", "rel-later", "--env", "dev"])
+        self.assertEqual(code, 0, out + err)
+
+    def test_running_the_closed_bundle_itself_does_not_stand_in_for_its_replacement(self) -> None:
+        # Seen live: the closed bundle ran, applied nothing and wrote its record; rel-later then passed without rel-new.
+        self._closed_dependency()
+        self.assertEqual(self._run_staging("rel-old")[0], 0)
+        code, out, _ = self._run_cli(["check", "rel-later", "--env", "staging"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("rel-new must run on staging before rel-later (it replaces rel-old, which after names)", out)
+
+    def test_after_a_closed_bundle_that_this_bundle_replaces_is_met(self) -> None:
+        self._bundle("rel-old", [PKG_B])
+        self._bundle("rel-new", [PKG_B2], after=["rel-old"])
+        self._link_example()
+        code, out, err = self._run_cli(["check", "rel-new", "--env", "staging"])
+        self.assertEqual(code, 0, out + err)
+
+    def test_order_puts_the_replacing_bundle_before_a_bundle_after_the_closed_one(self) -> None:
+        self._closed_dependency()
+        self.assertEqual([row["slug"] for row in self._json(["order", "--env", "staging"])["order"]], ["rel-new", "rel-later"])
+        self._run_cli(["order", "--write"])
+        self.assertEqual(self._run_staging("rel-new")[0], 0)
+        code, out, err = self._run_cli(["check", "rel-later", "--env", "staging"])
+        self.assertEqual(code, 0, out + err)
+
+    def test_a_replacing_bundle_that_itself_waits_for_this_one_makes_no_circle(self) -> None:
+        self._closed_dependency()
+        manifest = self._manifest("rel-new")
+        self._save_manifest("rel-new", {**manifest, "after": ["rel-later"]})
+        self.assertEqual([row["slug"] for row in self._json(["order", "--env", "staging"])["order"]], ["rel-later", "rel-new"])
+        code, out, err = self._run_cli(["check", "rel-later", "--env", "staging"])
+        self.assertEqual(code, 0, out + err)
+
     def test_collect_names_the_latest_deployed_copy(self) -> None:
         state = self._read_state()
         state["envs"]["dev"]["objects"]["PACKAGE BODY:PKG_B"] = {"source": tr.DEV_PKG_SOURCE.replace("ORDERS_PKG", "PKG_B")}

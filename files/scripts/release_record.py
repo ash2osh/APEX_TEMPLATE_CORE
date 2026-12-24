@@ -18,12 +18,14 @@ from typing import Any
 
 from .db_targets import Target
 from .release_state import (
-    database_conflicts, merge_state, recorded_execution_plan, staging_mismatches, state_identities, write_state,
+    database_conflicts, merge_state, plan_extends, recorded_execution_plan, resumed_in_plan_order, staging_mismatches,
+    state_identities, write_state,
 )
 from .sqlcl_session import SqlclError, SqlclTimeout, bash_command
 from .release_base import (
     BundleStep, PreflightResult, ReleaseError, _read_json_object, _safe_bundle_dir, _utc_now, _write_json_lf,
 )
+from .release_git import _staged_order_from_git
 from .release_source import compute_source_sha256
 from .release_session import _fetch_schema_objects, _source_text_for_hash
 
@@ -160,6 +162,27 @@ def _capture_live_hashes(
     return hashes
 
 
+def _plan_notes(
+    pre: PreflightResult, plan: Sequence[Mapping[str, str]], recorded: Sequence[Mapping[str, str]] | None, *,
+    older_record: bool, in_order: bool,
+) -> list[str]:
+    """What a staging run that skipped steps did not prove about the order production uses."""
+    if not in_order:
+        return ["the failed run finished its 01-ddl files in another order than release.json has now, so staging did not "
+                "prove this order; production will refuse"]
+    if older_record and recorded is None:
+        return ["the order staging ran these steps in is not known: the older staging record has none, and Git does not "
+                "show it (the steps were not committed when they ran, or that commit is gone); production will refuse"]
+    if older_record:
+        return ["the older staging record has no step order; it was taken from release.json at the commits staging ran"]
+    known = {step["file"] for step in recorded or ()}
+    skipped = {step["file"] for step in plan if step["section"] == "code"} - set(pre.to_apply)
+    added = [step["file"] for step in plan if step["section"] == "ddl" and step["file"] not in known]
+    if not (known and skipped and added):
+        return []
+    return [f"production runs {', '.join(added)} before the 02-code files; staging already had {len(skipped)} of them"]
+
+
 def _record_run_state(
     repo_root: Path,
     slug: str,
@@ -217,15 +240,24 @@ def _record_run_state(
         previous = None
     superseded = [step.rel_file for step in pre.superseded]
     plan = pre.execution_plan
-    ddl_order = [step["file"] for step in plan if step["section"] == "ddl"]
-    resumed_in_order = not pre.resumed or (
-        recorded_execution_plan(pre.partial, superseded) == plan and pre.resumed == ddl_order[:len(pre.resumed)]
-    )
-    # ASHARIF 2026-12-03: a delta may retain proof, but cannot certify an order it skipped.
+    # ASHARIF 2026-12-03: a delta may retain proof, but cannot certify an order it skipped. 2026-12-24: a step added at
+    # the end of its section ran after the staged ones, as in production. A record from before the plan existed (or from
+    # adopt) gets the order of the commits it names, never the order release.json has now.
     completed = set(pre.to_apply) | set(pre.resumed)
-    completed_plan = (completed == pre.current_shas.keys() and resumed_in_order) or (
-        recorded_execution_plan(previous, superseded) == plan
+    older_record = previous is not None and "executionPlan" not in previous
+    if previous is not None and older_record:
+        previous = {**previous, "executionPlan": _staged_order_from_git(repo_root, slug, previous)}
+    in_order = not pre.resumed or resumed_in_plan_order(pre.partial, plan, pre.resumed, superseded, pre.skipped)
+    if previous is not None and not in_order:
+        previous = {**previous, "executionPlan": None}  # the order before this run does not cover the resumed files
+    recorded_plan = recorded_execution_plan(previous, superseded)
+    completed_plan = in_order and (
+        completed == pre.current_shas.keys() or (recorded_plan is not None and plan_extends(recorded_plan, plan))
     )
+    if env == "staging":
+        older = older_record and completed != pre.current_shas.keys()
+        for note in _plan_notes(pre, plan, recorded_plan, older_record=older, in_order=in_order):
+            print(f"  NOTE: {note}", flush=True)
     new_state = merge_state(
         previous,
         slug=slug,

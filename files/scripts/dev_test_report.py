@@ -40,7 +40,7 @@ No SQL executed; no database connections; stdlib only.  Requires Python 3.10+.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -511,6 +511,25 @@ def _is_sensitive_key(key: str) -> bool:
     return bool(_SENSITIVE_KEY_RE.search(key))
 
 
+def _reason_lines(report: Mapping, scenarios: Sequence[Mapping]) -> list[str]:
+    """Why each scenario did not pass: its unmet prerequisites and the first line of its error."""
+    lines: list[str] = []
+    for scenario in scenarios:
+        if scenario.get("status") == "PASSED":
+            continue
+        reasons = []
+        for item in report.get("prerequisites") or []:
+            if item.get("scenarioId") != scenario.get("id") or item.get("status") == "satisfied":
+                continue
+            name = item.get("checkId") or f"{item.get('owner')}.{item.get('name')}"
+            reasons.append(f"{name} {item.get('status')}" + (f": {item['reason']}" if item.get("reason") else ""))
+        reasons.append(str(scenario.get("error") or ""))
+        lines += [
+            f"{scenario.get('id', '?')} {scenario.get('status', '?')}: {reason.splitlines()[0][:400]}" for reason in reasons if reason.strip()
+        ]
+    return lines
+
+
 def _render_summary(report: dict, *, as_markdown: bool) -> str:
     """Render a sanitized summary report.
 
@@ -540,6 +559,7 @@ def _render_summary(report: dict, *, as_markdown: bool) -> str:
         counts[s] = counts.get(s, 0) + 1
 
     exit_code = aggregate_exit(report)
+    reasons = _reason_lines(report, scenarios)
 
     # Sanitize diagnostics for display
     sanitized_diag_notes = []
@@ -573,6 +593,11 @@ def _render_summary(report: dict, *, as_markdown: bool) -> str:
         else:
             lines.append("_No scenarios recorded._")
         lines.append("")
+        if reasons:
+            lines.append("## Reasons")
+            lines.append("")
+            lines.extend(f"- {reason}" for reason in reasons)
+            lines.append("")
         lines.append("## Summary")
         lines.append("")
         summary_parts = [f"{v} {k}" for k, v in sorted(counts.items())]
@@ -600,6 +625,7 @@ def _render_summary(report: dict, *, as_markdown: bool) -> str:
         lines.append(f"DEV Test: {action.upper()} / {suite_id}")
         summary_parts = [f"{v} {k.lower()}" for k, v in sorted(counts.items())]
         lines.append("Scenarios: " + (", ".join(summary_parts) if summary_parts else "none"))
+        lines.extend(f"  {reason}" for reason in reasons)
         complete_str = "complete" if coverage.get("complete") else "incomplete"
         lines.append(f"Coverage: {complete_str}")
         lines.append(f"Cleanup: {cleanup_status}")

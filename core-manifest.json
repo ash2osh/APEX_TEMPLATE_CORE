@@ -20,18 +20,28 @@
   "excluded": [],
   "entries": [
     {
+      "path": "scripts/automation_status.py",
+      "sha256": "3f29a82042b33c257fa677819051bd443866329c2c1ef582b18f92ff18f487c8",
+      "executable": false
+    },
+    {
       "path": "scripts/backup_db.ps1",
-      "sha256": "1cfaff8e12aa1439c8eb36492afc3008635ac6d8b860fb651994cd1021c6519e",
+      "sha256": "73289a9cdb0b01bd910101cbde72f5ea117290630c1c581855137118f6ecd7bd",
       "executable": false
     },
     {
       "path": "scripts/backup_db.sh",
-      "sha256": "d9cd0ef84bd9b8c467d9cc14a908e430223063ca93d913dc64c7ceaf06f63ef3",
+      "sha256": "bd3e72cc329f616a7381eec344c75f06bffd56e10744dc9f94b4b2a5140030fc",
       "executable": true
     },
     {
       "path": "scripts/backup_db.sql",
-      "sha256": "76c789e3376377db7818f9d70fc07840720291d0da2624d3d8de0f6160c62d37",
+      "sha256": "01ee9ad21e1cad4dbe5a70f7358eb4dc7002ed5a9502eed60e245273f4324fce",
+      "executable": false
+    },
+    {
+      "path": "scripts/backup_db_long_lines.sql",
+      "sha256": "8f5d898a34ee544d35ffa7412f4b422d40da9c60416dcf4fd961f73e33275928",
       "executable": false
     },
     {
@@ -42,6 +52,11 @@
     {
       "path": "scripts/browser_mcp.py",
       "sha256": "daab7bae19ab5b1e331152ba38ac59fb46c2631c354bd00882e0d0ff500a00ed",
+      "executable": true
+    },
+    {
+      "path": "scripts/check_app_committed.py",
+      "sha256": "b0f1055911040f0f8e9f90599d9ed58a001c7cf9edde6f78dd13ad1e7259cdfd",
       "executable": true
     },
     {
@@ -66,7 +81,7 @@
     },
     {
       "path": "scripts/compare_schema.py",
-      "sha256": "0d1d0328d45c41f2800f6264fff630aa83b110992328d4a9848579347b0b2d9f",
+      "sha256": "f497f9b18f85912bd6f16126cf856be266de05af9773a8ad1f91d5a5f7116ed6",
       "executable": false
     },
     {
@@ -81,7 +96,7 @@
     },
     {
       "path": "scripts/db_targets.py",
-      "sha256": "1645d3ea4a0e11c51fa49d34c227187eb4fe65b0756f394df8b91d531f123037",
+      "sha256": "a81cc7d2fe332ac6ee14f212dbc4545dfac3829791a4f3997c065429cf7cc15f",
       "executable": false
     },
     {
@@ -111,12 +126,12 @@
     },
     {
       "path": "scripts/dev_test_core.py",
-      "sha256": "1dd52c3e3109237a5942d258b79b9bba1408a126fd63baa94021157e3319adcf",
+      "sha256": "38a63db013fb552829a544d25d23df3999586bc66c2e49f9d2c0b366f8aab996",
       "executable": false
     },
     {
       "path": "scripts/dev_test_core_types.py",
-      "sha256": "40004c078fb5a7313b8682ffb1925a5a2c3bde0dd76176e1ce8c7a40052ce346",
+      "sha256": "ce60f958157365b418ad6bf8a720c310fd187479a64af59edac0e3258f25aea3",
       "executable": false
     },
     {
@@ -131,12 +146,12 @@
     },
     {
       "path": "scripts/dev_test_report.py",
-      "sha256": "c0d07277a0c999f43f66d4ec60aa39d83cb556f3c41c66e823f28634ff089083",
+      "sha256": "1a2e5da109c171b14bf8b0046ad0ea2748ba208d6f35ed94f9f88cd56a547997",
       "executable": false
     },
     {
       "path": "scripts/dev_test_runtime.py",
-      "sha256": "bc1dffb740451b1b98492b3bb3711082b5551f4cbffa1e3be3abe2b93de570bc",
+      "sha256": "61919eb1d1f08dc2ec851323d043e7d0d90b17386a5ac944d0610cd101937bae",
       "executable": false
     },
     {
@@ -236,7 +251,7 @@
     },
     {
       "path": "scripts/pre_push_check.py",
-      "sha256": "b7c9246aab2d7e09e516550c9996e45a7d5a8963e6b73885da2221fb322b3bbe",
+      "sha256": "2c55aeca23305c8207754c2fdefc9f1c30ba8ae4a06a23a6ed47cb66752fdce6",
       "executable": false
     },
     {
@@ -251,32 +266,32 @@
     },
     {
       "path": "scripts/read_only_query.py",
-      "sha256": "2a813982deb2c8e0751087639ae9753ccaf046f329a302e3a124066a374e48a7",
+      "sha256": "e233fb4a198aa04c7230a153696e82fdeeb4449c523391dc8eaf4a54a4df7c25",
       "executable": false
     },
     {
       "path": "scripts/release.py",
-      "sha256": "dc1a91cce35c2698b8593841e752204fb55146519b76f52fb968bbd7fe258228",
+      "sha256": "1db3ff61dbd1a8e014d00548d8ae001c3c62300f2046cef2c74d2eb5de850015",
       "executable": false
     },
     {
       "path": "scripts/release_adopt.py",
-      "sha256": "27ca746b7299b37d1d14931112c705ee28ccb6653d7b68eae2bbad720ba19141",
+      "sha256": "47e550110d4c843320a1d620b65a073cd45ea397d593b4c2a5b501e183ed361d",
       "executable": false
     },
     {
       "path": "scripts/release_base.py",
-      "sha256": "215199de3aa4d2babbbc49a3a20e90ff575b4dfc8bf5bbebbf58e19daececb44",
+      "sha256": "403b72dbee5c8ccc0a8dd844ad8da5488330ec5c3fea7666a30d137e029c279c",
       "executable": false
     },
     {
       "path": "scripts/release_commands.py",
-      "sha256": "ccc1cccc8fddcff85f98987046290bd039010dde275275b3aa77514313903f8b",
+      "sha256": "c9d1dd0e20dfe5afa9b922348bda0d3bd76fbee317bd73c0eba4881005057977",
       "executable": false
     },
     {
       "path": "scripts/release_drivers.py",
-      "sha256": "b8640c6f7c7c146229ff61273d2f0c6a474ec2019c11eaf55e0426a899283cfd",
+      "sha256": "4c4409367f95bb3b2903aa6c6e559d797e23d1a181fbdf06d959f8bed2118e2d",
       "executable": false
     },
     {
@@ -286,42 +301,47 @@
     },
     {
       "path": "scripts/release_gate.py",
-      "sha256": "ce30096b375916d4b1bb004eddb721a64fe95990f0e0c4782f90c2a967b7e768",
+      "sha256": "8784ed4135cb552ae75e8bc8ae27fb08de6cb9f5f27b1ee109128158d5e6a882",
       "executable": false
     },
     {
       "path": "scripts/release_git.py",
-      "sha256": "f9e6415fb681c3fdd2cdce16047f00e1d1dbc3aa48ed6c15e00fe394293598ac",
+      "sha256": "a523aa66454f89770e65546e2c17af952fb18a25685b640906b54ef3b7e1b702",
+      "executable": false
+    },
+    {
+      "path": "scripts/release_invalids.py",
+      "sha256": "55854e9cee866abf015a2a48063beadd9495e55a2f54088f9eba2f0ccd27e281",
       "executable": false
     },
     {
       "path": "scripts/release_manifest.py",
-      "sha256": "2797af6256a012d6213bc9a0f2aca6e5ac9b5019ae92b2325447c4dc01d70c55",
+      "sha256": "70b301123c4bba3ff4938da2bf80d1c12ebe160432b57896f364b1fdc97038de",
       "executable": false
     },
     {
       "path": "scripts/release_needs.py",
-      "sha256": "9917f4f4d84decc0ff21a32ec301c7f1eb8c89bb2e4c82cc7b9ec71af8f72d6a",
+      "sha256": "baa3fa7fc4f98e7307bd39e87a81ee8f1e7d5e601c49a905b83730a4be002438",
       "executable": false
     },
     {
       "path": "scripts/release_preflight.py",
-      "sha256": "533dd368de7163e802fdefbc0feddfaaf14dfb6b3d8c7e6dcdfa9cdbb36863f7",
+      "sha256": "93ad93501912f57c85a7656faa967d65926ac57d81d3e61bed588b4a5ebe5c1c",
       "executable": false
     },
     {
       "path": "scripts/release_record.py",
-      "sha256": "9aa6708630c7620b619747281cacbca27d0debec1c437e0a273fb849516f1369",
+      "sha256": "8ae9f7c1e1a53433e905a9a7ece05464ac1f9101718a5daad91c9e3ce670d5cf",
       "executable": false
     },
     {
       "path": "scripts/release_run.py",
-      "sha256": "e6df846fa52d5386a8810d19f6159fc6bdbbc5c97a6dc4cf7ee98a52908d5745",
+      "sha256": "8a6ecfb2957d37ceed5e31b3d5444a213ab3183fde16ac2dcfb9c5d6fb14f50a",
       "executable": false
     },
     {
       "path": "scripts/release_session.py",
-      "sha256": "b11ca3f0f7f3ab759004a95ac0f31f7eff64c226becafb8613a8414dd05f9b2c",
+      "sha256": "e00e33d4f4101daaf3482510046e03bfbbcc96aad3281f2af487d8c6f881e233",
       "executable": false
     },
     {
@@ -331,7 +351,7 @@
     },
     {
       "path": "scripts/release_state.py",
-      "sha256": "30d1e46d1c8692cc14854b43fc5f9f5b3dc8a5797f36b75a1ca2209339d05310",
+      "sha256": "3551934503919e96a2c473bba67849f1341e1682fa29ff78c996ad88c4ab9199",
       "executable": false
     },
     {
@@ -346,12 +366,12 @@
     },
     {
       "path": "scripts/schema_catalog.sql",
-      "sha256": "68e35b4e8b14293a74a1202b159541f54ee3b9c2eff08496e66d0308b0426739",
+      "sha256": "56ff970e58d82cfcad9088f1f6b574b6587b39766ffaecff93629d8b4b041cc8",
       "executable": false
     },
     {
       "path": "scripts/schema_normalization.py",
-      "sha256": "60bd7d8b07b2cecf21829f16f1b8b830884cb1fc60215e715b57ee6deff02623",
+      "sha256": "50a1beab7901f01e4d611ea0575f2752160731d851dc2cd4285e08aca10fe5ae",
       "executable": false
     },
     {
@@ -391,7 +411,7 @@
     },
     {
       "path": "scripts/staging_neutralize.py",
-      "sha256": "1fe5a76f0f79bcbfd7ca1289bf53315dc074bc7dd0142eadfb74b39b36b3a152",
+      "sha256": "83a8c7e51163386737010f7a03f2b191366d1995b8cc7a0a04393bc935b702aa",
       "executable": false
     },
     {
@@ -456,7 +476,7 @@
     },
     {
       "path": "tests/_test_subprocess_safety.py",
-      "sha256": "7b0c86c16679925b242cb4b7005180dad521f689734c59d23f6b9e1982c16531",
+      "sha256": "a53ed59025c81e6c12335ce3d9f93edf983e7baa31b0f805c9b69971eebe6ee9",
       "executable": false
     },
     {
@@ -540,13 +560,18 @@
       "executable": false
     },
     {
+      "path": "tests/test_automation_status.py",
+      "sha256": "47e9f6d1541630bac8fe26271f2a42298ef5d03f9556ba0bc87c50f218e4937d",
+      "executable": false
+    },
+    {
       "path": "tests/test_backup_manifest.py",
       "sha256": "238fd6f8e855b0ab56cb67918f8feef448ffeeb48c688e84a197fd379a487ec0",
       "executable": false
     },
     {
       "path": "tests/test_backup_ords_cli.py",
-      "sha256": "6877555600ef85cd1872083045b99ae01889398dd3040cc458538b356e8e1b3b",
+      "sha256": "7d86bdacdaca82ebbbcd5ec3806a31c829feed24b2690003b9464ec66202f7dc",
       "executable": false
     },
     {
@@ -565,6 +590,11 @@
       "executable": false
     },
     {
+      "path": "tests/test_check_app_committed.py",
+      "sha256": "c6a7e3c365dd7f1b3bf75cb1c8b786b8085fc7ae0e7e2090e3b70921d613971c",
+      "executable": false
+    },
+    {
       "path": "tests/test_chrome_mcp_daemon.py",
       "sha256": "c6b2bd533f3df69eaf01a6f7e828ddea814ffa9566abf3639ef3d0d80db46abd",
       "executable": false
@@ -576,7 +606,7 @@
     },
     {
       "path": "tests/test_compare_schema.py",
-      "sha256": "4bfe3cb1d828041db2193d546ba385f2c1981de6f3fc7837e3e906bc842ad663",
+      "sha256": "59bf2a8aaa50e64097c9f6d0ea0eb6920051722d9d5ef39a339587dfeacdb9c4",
       "executable": false
     },
     {
@@ -591,7 +621,7 @@
     },
     {
       "path": "tests/test_db_targets.py",
-      "sha256": "ebad64c02212989c01429dbda731e4045a3a242bb5efe3e8fd4bec5099d11e20",
+      "sha256": "cd6fb8f28b4db884ad54a9d0319d55c7ed88560c4ec07c76ee2d3f53b3bc4503",
       "executable": false
     },
     {
@@ -616,7 +646,7 @@
     },
     {
       "path": "tests/test_dev_test_core_types.py",
-      "sha256": "5957ec8d2e63953c558c80d17e720d5b82de13ae144d81e3a3806721c91ab149",
+      "sha256": "f3a7680445c14546bd26d3ad4cb541a51f9eadc320f366b0094f0e038ea702b6",
       "executable": false
     },
     {
@@ -651,17 +681,17 @@
     },
     {
       "path": "tests/test_dev_test_report.py",
-      "sha256": "22df9f1482c303e75250f35c50f134832231cd4e94546d69cfdcdce0f581a08c",
+      "sha256": "56fba105eac760e024c6ee9a0b8f98a04fa3bca1c044f17697cbba387be8b08b",
       "executable": false
     },
     {
       "path": "tests/test_dev_test_runtime.py",
-      "sha256": "e369d7e2ca8c42f7f57dd372e15352e73d0f4def29b963d81fc82292584cbe06",
+      "sha256": "29a560c9ce0a12b352f476e4dd8383b2946803e19251295f48ed81ce7e1145c2",
       "executable": false
     },
     {
       "path": "tests/test_dev_test_target.py",
-      "sha256": "c80a2c1ea7115b42efa32b2380269eec0087f9401744453bade5ad53b5364464",
+      "sha256": "205fbea6921f2fd00af84d5334195bce5656cc7d7eb82b12f18786c92f481f6d",
       "executable": false
     },
     {
@@ -761,7 +791,7 @@
     },
     {
       "path": "tests/test_pre_push_check.py",
-      "sha256": "7178f00b16242ef083761947f33b1097e6234df699658d003134f23a1de2e9fa",
+      "sha256": "11d158aabfcbdb53feac70d6e700d0079defa9f386926b877d0da05e4d96caf1",
       "executable": false
     },
     {
@@ -771,7 +801,7 @@
     },
     {
       "path": "tests/test_read_only_query.py",
-      "sha256": "0a8baab1a52a0e4f2ec15a651e4889d7926ecbcbe530caf97023dd9ad99189b4",
+      "sha256": "c38c5df01675f86b97843790f40ee702d299f1eb5b3810e16a6248895999a6f2",
       "executable": false
     },
     {
@@ -781,12 +811,12 @@
     },
     {
       "path": "tests/test_release.py",
-      "sha256": "9ecd8618ff0f6ff1e99cf984c174b9b2cd621eea3054785534062d73bc9cb27d",
+      "sha256": "488ba73249f8ebccbdbc27a0e6ca3c638edb3bf6f8b9c0826ba8a0b7e793c8dd",
       "executable": false
     },
     {
       "path": "tests/test_release_folder_rules.py",
-      "sha256": "d964d9dfb655f0d6be84261bbde258e3c40b16ea122e4c8daa8f8ebefb9b7418",
+      "sha256": "c5f6531955962a06bc46c1dced9c920b7a83be52e1215c7e0062fc39089ca233",
       "executable": false
     },
     {
@@ -801,12 +831,12 @@
     },
     {
       "path": "tests/test_release_state.py",
-      "sha256": "6e6e755bde56a98314a7f0c7c28292e9f6eb58949423e443f079118c0ff4621e",
+      "sha256": "dcc5d7a6694606571bee7929f3f8f6d6af7080b240488663877d0f17277b0650",
       "executable": false
     },
     {
       "path": "tests/test_release_supersede_order.py",
-      "sha256": "1f705c966e9b6ca554908e4daec740b8e873c42f5b1d04a1e9d20e2d3b3d9e33",
+      "sha256": "4d4f2e2a4abbf333694476573f796b92efcdba614201d04fd1d5d35d98f973cb",
       "executable": false
     },
     {
@@ -821,7 +851,7 @@
     },
     {
       "path": "tests/test_schema_normalization.py",
-      "sha256": "d97f06ec753544437e2d7ffe852ef5d826a738fa1273149375fcf96324acf4fd",
+      "sha256": "bc2309f330667e53ddc2e0ccc0615a90c4a92ad6637c3e657a716106a2fde32f",
       "executable": false
     },
     {
@@ -831,7 +861,7 @@
     },
     {
       "path": "tests/test_sql_driver_contracts.py",
-      "sha256": "84f804c2048d23fe85e489315c0c1f2938a4385de8635f29ac91e7408af72c6e",
+      "sha256": "219fdfa5553efad75dfc201d1670481b2453acc6a4d952fea5f56d49c6b483fd",
       "executable": false
     },
     {
@@ -856,7 +886,7 @@
     },
     {
       "path": "tests/test_staging_neutralize.py",
-      "sha256": "ef75e2142d529ab479d64db08844c9abb8391adc2b067ed5e308b9f17385142b",
+      "sha256": "5c0299d2652089b85788802e6df0590d729a7c04f3a7c13e87afa0e118c5eb26",
       "executable": false
     },
     {

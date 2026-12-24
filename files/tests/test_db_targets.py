@@ -370,7 +370,8 @@ class DevReadFallbackTests(unittest.TestCase):
         with self.assertRaises(self.api().TargetResolutionError) as raised:
             self.api().resolve_target(TABLES_ONLY_ENV, "dev", "migration", schema="DATA_A")
         self.assertEqual(
-            "schema DATA_A is not listed in CODE_SCHEMA for dev; configured: APP_DEV",
+            "schema DATA_A is not listed in CODE_SCHEMA for dev; configured: APP_DEV; "
+            "to release into another schema, set MIGRATION_SCHEMA, MIGRATION_SQLCL_CONNECTION and MIGRATION_EXPECTED_USER",
             str(raised.exception),
         )
 

@@ -19,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from .dev_test_bindings import validate_bindings
 from .db_targets import Target, TargetResolutionError, looks_like_production_identity, resolve_target, split_list
 from .local_config import ConfigError, read_project_env
-from .sqlcl_session import SqlclError, driver_epilogue, run_sqlcl
+from .sqlcl_session import SqlclError, SqlclTimeout, driver_epilogue, run_sqlcl
 
 
 SAFE_FUNCTIONS = {
@@ -1027,7 +1027,7 @@ def read_query_input(*, sql: str | None, file: str | None) -> str:
         if len(raw) > MAX_QUERY_BYTES:
             raise QueryError(f"query file exceeds the {MAX_QUERY_BYTES}-byte input limit")
         try:
-            query = raw.decode("utf-8")
+            query = raw.decode("utf-8-sig")  # Windows editors put a byte order mark first
         except UnicodeDecodeError:
             raise QueryError("query file must contain UTF-8 SQL") from None
     validate_query(query)
@@ -1077,8 +1077,50 @@ def run_query(
                     f"query names a database function: {', '.join(names)}; qualify a column with its relation alias "
                     "(alias.column), using an alias that is not the name of a package or schema"
                 ) from None
-            raise QueryError("SQLcl did not complete within the limit; the query result is unknown and withheld") from None
+            raise QueryError(_failure_text(error, marker)) from None
         return parse_query_output(result.output, marker, target, max_rows=max_rows)
+
+
+# These messages name only an object, a login or a host. Others can quote a data value, so only their number is shown.
+_NAMED_ERRORS = {
+    "ORA-00904", "ORA-00918", "ORA-00923", "ORA-00933", "ORA-00936", "ORA-00942", "ORA-00979", "ORA-01005", "ORA-01017",
+    "ORA-01031", "ORA-02289", "ORA-03048", "ORA-03049", "ORA-04043", "ORA-12154", "ORA-12514", "ORA-12541", "ORA-28000",
+    "ORA-28001",
+}
+
+
+def _failure_text(error: SqlclError, marker: str) -> str:
+    """Why SQLcl failed, without the query text or a data value.
+
+    Once the query runs, its rows are in the output too, and a value can read like an Oracle error. Only the error block
+    of SQLcl names this run's driver, whose directory has a random name, so only that block is trusted for a text.
+    """
+    if isinstance(error, SqlclTimeout):
+        return f"SQLcl did not complete within the limit ({error.timeout_seconds:g} s); the query result is unknown and withheld"
+    output = error.output or ""
+    rows = re.search(rf"(?m)^{re.escape(marker)}_DATA_BEGIN[ \t]*\r?$", output)
+    unknown = None if rows else re.search(r"(?m)^\s*Unknown connection (\S+)", output)
+    if unknown:
+        return f"SQLcl has no saved connection named {unknown.group(1)}; correct the name in .env or save the connection"
+    if rows:
+        output = output[rows.end():]
+        block = list(re.finditer(rf"(?m)^Error starting at line\b.*{re.escape(error.run_dir.name)}[\\/]query\.sql", output))
+        if not block:
+            code = re.search(r"(?m)^(ORA-\d{5}|SP2-\d{4}):", output)
+            if code is None:
+                return "SQLcl did not complete; the query result is unknown and withheld"
+            return (f"SQLcl printed {code.group(1)} between the rows: a row could not be read, or a value in the result holds "
+                    "that text; the result is withheld")
+        # SQLcl repeats the command first, and a literal in it can read like an error too; its report comes after that.
+        report = re.search(r"(?m)^\s*Error report -", output[block[-1].end():])
+        output = output[block[-1].end() + report.end():] if report else ""
+    found = re.search(r"(?<![\w-])(ORA-\d{5}|SP2-\d{4}): ?([^\r\n]*)", output)
+    if found is None:
+        return "SQLcl did not complete; the query result is unknown and withheld"
+    code, text = found.groups()
+    if code in _NAMED_ERRORS:
+        return f"the query failed: {code}: {re.sub(r'[(]CONNECTION_ID=[^)]*[)]', '', text).strip()}"
+    return f"the query failed with {code} (its text may quote data, so only the number is shown)"
 
 
 def build_parser() -> argparse.ArgumentParser:

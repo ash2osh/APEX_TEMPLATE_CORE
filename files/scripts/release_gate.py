@@ -8,7 +8,7 @@ from __future__ import annotations
 import heapq
 import json
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -118,6 +118,65 @@ def _dependency_slugs(manifest: Mapping[str, Any], steps: Sequence[BundleStep]) 
             if bundle not in out:
                 out.append(bundle)
     return out
+
+
+def _replacing_bundles(
+    name: str, loaded: Mapping[str, tuple[dict[str, Any], list[BundleStep]]]
+) -> tuple[list[str], list[str]]:
+    """For a closed bundle: (the bundles that install its objects now, the broken links), each chain followed to its end."""
+    found: list[str] = []
+    broken: list[str] = []
+    for step in loaded[name][1]:
+        link, seen = step.superseded_by, {(name, step.rel_file)}
+        while link is not None:
+            entry = None if link in seen else _code_entry(loaded, *link)
+            if entry is None:
+                broken.append(f"{link[0]}/{link[1]}")
+                break
+            seen.add(link)
+            if entry.superseded_by is None and link[0] not in found:
+                found.append(link[0])
+            link = entry.superseded_by
+    return found, broken
+
+
+def _is_closed_draft(name: str, loaded: Mapping[str, tuple[dict[str, Any], list[BundleStep]]]) -> bool:
+    return name in loaded and loaded[name][0].get("status") != "deployed" and _bundle_is_closed(*loaded[name])
+
+
+def _applied_nothing(record: Mapping[str, Any]) -> bool:
+    return not record.get("steps") and not record.get("apps") and (record.get("lastRun") or {}).get("applied") == 0
+
+
+def _comes_after(name: str, target: str, loaded: Mapping[str, tuple[dict[str, Any], list[BundleStep]]]) -> bool:
+    """Whether `name` waits for `target`, directly or through other bundles."""
+    todo, seen = [name], {name}
+    while todo:
+        current = todo.pop()
+        if current not in loaded:
+            continue
+        near = _dependency_slugs(*loaded[current])
+        near += [new for old in _after_names(loaded[current][0]) if _is_closed_draft(old, loaded)
+                 for new in _replacing_bundles(old, loaded)[0]]
+        if target in near:
+            return True
+        todo += [item for item in near if item not in seen]
+        seen.update(near)
+    return False
+
+
+def _closed_after(
+    slug: str, loaded: Mapping[str, tuple[dict[str, Any], list[BundleStep]]]
+) -> list[tuple[str, str]]:
+    """(closed bundle in this one's after list, bundle that replaced it), for each replacement to wait for.
+
+    ASHARIF 2026-12-24: a closed bundle applies nothing, so its objects come from the bundles that replaced it. This
+    bundle itself, and a replacement that comes after this bundle, are left out: waiting for them would never end.
+    """
+    return [
+        (dep, new) for dep in _after_names(loaded[slug][0]) if _is_closed_draft(dep, loaded)
+        for new in _replacing_bundles(dep, loaded)[0] if new != slug and not _comes_after(new, slug, loaded)
+    ]
 
 
 def _superseded_json(steps: Sequence[BundleStep]) -> list[dict[str, Any]]:
@@ -352,6 +411,9 @@ def _bundle_gate(
                     )
 
     # 4. the same object in another open bundle: refuse when the content differs, note when it is identical
+    # ASHARIF 2026-12-24: only bundles that may run on this environment can meet here. A DEV-only variant and a
+    # staging/production variant of one object, each in its own bundle, never overwrite each other.
+    here = {name: item for name, item in others.items() if environment_problem(name, item[0], env) is None}
     digests: dict[Path, str | None] = {}
 
     def _digest(step: BundleStep) -> str | None:
@@ -368,7 +430,7 @@ def _bundle_gate(
             continue
         key = _object_key(step.schema, step.object_type, step.object_name)
         label = f"{step.schema}.{step.object_name} ({step.object_type})"
-        for other_name, (other_manifest, other_steps) in others.items():
+        for other_name, (other_manifest, other_steps) in here.items():
             if other_manifest.get("status") == "deployed":
                 continue
             for other in other_steps:
@@ -403,7 +465,7 @@ def _bundle_gate(
             key = _object_key(step.schema, step.object_type, step.object_name)
             label = f"{step.schema}.{step.object_name} ({step.object_type})"
             deployed_copies: list[tuple[str, str, BundleStep]] = []
-            for other_name, (other_manifest, other_steps) in others.items():
+            for other_name, (other_manifest, other_steps) in here.items():
                 if other_manifest.get("status") != "deployed":
                     continue
                 at = str(other_manifest.get("deployedAt") or "")
@@ -466,7 +528,8 @@ def _bundle_gate(
     # 5. the env order gate: every 'after' dependency must already have run on this environment (or be deployed).
     # ASHARIF 2026-11-30 (review of #45): supersedes does not gate a run. A superseded step is never applied, so
     # the older bundle cannot overwrite the newer copy in either order, and an abandoned draft must not block.
-    deps = _dependency_slugs(manifest, steps)
+    replacements = _closed_after(slug, loaded)
+    deps = list(dict.fromkeys([*_dependency_slugs(manifest, steps), *(new for _old, new in replacements)]))
     for dep in _after_names(manifest):
         if dep in unreadable:
             gate.failures.append(f"after names {dep}, but releases/{dep}/release.json is unreadable: {unreadable[dep]}")
@@ -481,12 +544,26 @@ def _bundle_gate(
         except StateError as exc:
             gate.failures.append(f"{dep} must run on {env} before {slug} (after in release.json); {exc}")
             continue
-        if recorded is None:
-            dep_problem = environment_problem(dep, others[dep][0], env)
-            gate.failures.append(
-                f"{dep} must run on {env} before {slug} (after in release.json); "
-                + (f"but {dep_problem}" if dep_problem else f"releases/{dep}/state/{env}.json not found")
-            )
+        # The record of a closed bundle that applied nothing says nothing about the bundle that replaced it.
+        if recorded is not None and not (_is_closed_draft(dep, loaded) and _applied_nothing(recorded)):
+            continue
+        waits, why = [dep], "after in release.json"
+        if _is_closed_draft(dep, loaded):
+            # Every step of dep is superseded, so running it would apply nothing: wait for what replaced it.
+            waits, why = [new for old, new in replacements if old == dep], f"it replaces {dep}, which after names"
+            for link in _replacing_bundles(dep, loaded)[1]:
+                gate.failures.append(f"after names {dep}, which is superseded by {link}, but that entry cannot be read")
+        for name in waits:
+            if others[name][0].get("status") == "deployed":
+                continue
+            try:
+                if name != dep and load_state(repo_root / "releases" / name, name, env) is not None:
+                    continue
+                name_problem = environment_problem(name, others[name][0], env)
+                reason = f"but {name_problem}" if name_problem else f"releases/{name}/state/{env}.json not found"
+            except StateError as exc:
+                reason = str(exc)
+            gate.failures.append(f"{name} must run on {env} before {slug} ({why}); {reason}")
 
     # 6. releases/ORDER.txt, when it exists, must list this bundle after its dependencies
     order_path = repo_root / "releases" / ORDER_FILE
@@ -508,13 +585,15 @@ def _bundle_gate(
     return gate
 
 
-def _other_bundle_copies(repo_root: Path, slug: str, schema: str, object_type: str, object_name: str) -> list[tuple[str, str]]:
-    """(bundle, file) of every code entry in another open bundle that installs the same object."""
+def _other_bundle_copies(
+    repo_root: Path, slug: str, schema: str, object_type: str, object_name: str, environments: Collection[str]
+) -> list[tuple[str, str]]:
+    """(bundle, file) of every code entry in another open bundle for one of `environments` that installs the same object."""
     others, _unreadable = _load_other_bundles(repo_root, slug)
     key = _object_key(schema, object_type, object_name)
     found: list[tuple[str, str]] = []
     for other_name, (other_manifest, other_steps) in others.items():
-        if other_manifest.get("status") == "deployed":
+        if other_manifest.get("status") == "deployed" or not set(environments) & set(parse_environments(other_manifest)):
             continue
         for other in other_steps:
             if other.section == "code" and _object_key(other.schema, other.object_type, other.object_name) == key:
@@ -522,13 +601,15 @@ def _other_bundle_copies(repo_root: Path, slug: str, schema: str, object_type: s
     return found
 
 
-def _latest_deployed_copy(repo_root: Path, slug: str, schema: str, object_type: str, object_name: str) -> tuple[str, str] | None:
+def _latest_deployed_copy(
+    repo_root: Path, slug: str, schema: str, object_type: str, object_name: str, environments: Collection[str]
+) -> tuple[str, str] | None:
     """ASHARIF 2026-11-30: (bundle, file) of the most recently deployed code entry for the object, if any."""
     others, _unreadable = _load_other_bundles(repo_root, slug)
     key = _object_key(schema, object_type, object_name)
     best: tuple[str, str, str] | None = None
     for other_name, (other_manifest, other_steps) in others.items():
-        if other_manifest.get("status") != "deployed":
+        if other_manifest.get("status") != "deployed" or not set(environments) & set(parse_environments(other_manifest)):
             continue
         at = str(other_manifest.get("deployedAt") or "")
         for other in other_steps:
@@ -611,7 +692,7 @@ def cmd_order(repo_root: Path, *, env: str | None, write: bool, fmt: str) -> int
                 )
             if dep not in loaded:
                 raise ReleaseError(f"releases/{name} depends on {dep}, which has no bundle (after/supersedes in release.json)")
-        deps[name] = items
+        deps[name] = list(dict.fromkeys([*items, *(new for _old, new in _closed_after(name, loaded))]))
     order_path = releases_dir / ORDER_FILE
     listed_names = _read_order_file(order_path) if order_path.is_file() else []
     for name in listed_names:
@@ -703,7 +784,10 @@ def cmd_order(repo_root: Path, *, env: str | None, write: bool, fmt: str) -> int
 
 def _status_label(effective: str, mismatches: Sequence[str], total: int, has_staging: bool) -> str:
     if effective == "stale":
-        return f"staged (stale: {len(mismatches)} changed)"
+        orders = {"missing execution plan": "step order not recorded on staging", "execution plan changed": "step order changed"}
+        reasons = [orders[item] for item in mismatches if item in orders]
+        changed = len(mismatches) - len(reasons)
+        return f"staged (stale: {', '.join([f'{changed} changed'] * bool(changed) + reasons)})"
     if effective == "draft" and has_staging and mismatches:
         return f"draft: {len(mismatches)} of {total} steps not on staging"
     return effective

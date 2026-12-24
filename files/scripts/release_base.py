@@ -69,6 +69,11 @@ BACKUP_OBJECT_TYPES = {
 }
 _DDL_IDENT_PART = r'(?:"[A-Za-z0-9_$#]+"|[A-Za-z][A-Za-z0-9_$#]*)'
 _DDL_QUALIFIED_IDENT = rf"({_DDL_IDENT_PART})(?:\s*\.\s*({_DDL_IDENT_PART}))?"
+# DROP <type> <name>: group 1 is the type, 2 and 3 the (qualified) name.
+_DDL_DROP_RE = re.compile(
+    rf"(?is)\bDROP\s+(PACKAGE\s+BODY|TYPE\s+BODY|MATERIALIZED\s+VIEW|TABLE|TRIGGER|VIEW|INDEX|SEQUENCE|SYNONYM|PROCEDURE"
+    rf"|FUNCTION|PACKAGE|TYPE)\s+(?:IF\s+EXISTS\s+)?{_DDL_QUALIFIED_IDENT}"
+)
 _SQL_COMMENT_RE = re.compile(r"/\*.*?\*/|--[^\r\n]*", re.DOTALL)
 # A comment, a string (plain or q-quoted) or a quoted name. Matching strings too keeps '/*' and '--' inside them.
 _SQL_COMMENT_OR_STRING_RE = re.compile(
@@ -155,6 +160,10 @@ class PreflightResult:
     # warnings never refuse; needs holds one {"need", "found"} for each entry tested on the target
     warnings: list[str] = field(default_factory=list)
     needs: list[dict[str, Any]] = field(default_factory=list)
+    # The record of a failed run that this run repeats without --resume (state/<env>.partial.json, or scratch/ for prod).
+    failed_record: dict[str, Any] | None = None
+    # Set when a run that asks for the staging proof would refuse; `check` prints it as a warning.
+    proof_refusal: str | None = None
 
 
 def _utc_now() -> str:
@@ -321,10 +330,7 @@ def _extract_ddl_candidate_objects(sql_text: str, default_schema: str) -> list[t
         if split:
             _add(split[0], obj_type, split[1])
 
-    for match in re.finditer(
-        rf"(?is)\bDROP\s+(PACKAGE\s+BODY|TYPE\s+BODY|MATERIALIZED\s+VIEW|TABLE|TRIGGER|VIEW|INDEX|SEQUENCE|SYNONYM|PROCEDURE|FUNCTION|PACKAGE|TYPE)\s+(?:IF\s+EXISTS\s+)?{_DDL_QUALIFIED_IDENT}",
-        cleaned,
-    ):
+    for match in _DDL_DROP_RE.finditer(cleaned):
         obj_type = " ".join(match.group(1).upper().split())
         split = _split_ddl_schema_obj(match.group(2), match.group(3), default_schema)
         if split:

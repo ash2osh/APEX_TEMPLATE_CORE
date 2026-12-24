@@ -16,7 +16,7 @@ from typing import Any
 from .db_targets import Target, looks_like_production_identity
 from .sqlcl_session import SQLCL_ERROR_RE, SqlclError, SqlclTimeout, driver_epilogue
 from .release_base import (
-    BundleStep, ReleaseError, _DDL_IDENT_PART, _TRIGGER_DISABLE_TAIL_RE, _TRIGGER_ENABLE_TAIL_RE, _clean_ddl_ident,
+    BundleStep, ReleaseError, _DDL_IDENT_PART, _SQL_COMMENT_OR_STRING_RE, _TRIGGER_DISABLE_TAIL_RE, _TRIGGER_ENABLE_TAIL_RE, _clean_ddl_ident,
     _sql_literal, _utc_stamp,
 )
 from .release_source import strip_plsql_code_type
@@ -26,7 +26,8 @@ def _extract_framed_json(output: str, marker: str) -> dict[str, Any]:
     begin = f"RELEASE_{marker}_BEGIN"
     end = f"RELEASE_{marker}_END"
     verified = f"RELEASE_{marker}_VERIFIED"
-    lines = output.splitlines()
+    # Split at line feeds only: splitlines() also breaks at U+0085, U+2028 and others, and the join below would lose them.
+    lines = output.replace("\r\n", "\n").split("\n")
     try:
         start = lines.index(begin)
         finish = lines.index(end, start + 1)
@@ -128,6 +129,40 @@ def _plsql_identity_lines(obj_var: str = "l_id") -> list[str]:
     ]
 
 
+def _plsql_read_source_lines(owner: str, object_type: str, name: str, clob_var: str) -> list[str]:
+    """Read one object's ALL_SOURCE text into clob_var; needs l_bytes, l_piece, l_dest, l_from, l_lang and l_warn.
+
+    ASHARIF 2026-12-24: a line over 4,000 bytes comes back in pieces cut at byte 4,000, also inside a character. Joined
+    as text, both halves become U+FFFD and staging then stores them, so the pieces are joined as bytes.
+    """
+    return [
+        "  DBMS_LOB.CREATETEMPORARY(l_bytes, TRUE);",
+        "  FOR r IN (SELECT text FROM ALL_SOURCE",
+        f"             WHERE OWNER = {owner} AND TYPE = {object_type} AND NAME = {name}",
+        "             ORDER BY line) LOOP",
+        "    IF r.text IS NOT NULL THEN",
+        "      l_piece := UTL_RAW.CAST_TO_RAW(r.text);",
+        "      DBMS_LOB.WRITEAPPEND(l_bytes, UTL_RAW.LENGTH(l_piece), l_piece);",
+        "    END IF;",
+        "  END LOOP;",
+        "  IF DBMS_LOB.GETLENGTH(l_bytes) > 0 THEN",
+        "    l_dest := 1; l_from := 1; l_lang := DBMS_LOB.DEFAULT_LANG_CTX;",
+        f"    DBMS_LOB.CONVERTTOCLOB({clob_var}, l_bytes, DBMS_LOB.LOBMAXSIZE, l_dest, l_from, DBMS_LOB.DEFAULT_CSID, l_lang, l_warn);",
+        "  END IF;",
+        "  DBMS_LOB.FREETEMPORARY(l_bytes);",
+    ]
+
+
+_PLSQL_SOURCE_LINE_VARS = [
+    "  l_bytes   BLOB;",
+    "  l_piece   RAW(32767);",
+    "  l_dest    INTEGER;",
+    "  l_from    INTEGER;",
+    "  l_lang    INTEGER;",
+    "  l_warn    INTEGER;",
+]
+
+
 def _render_fetch_objects_driver(
     target: Target,
     items: Sequence[tuple[str, str]],
@@ -158,6 +193,7 @@ def _render_fetch_objects_driver(
         "  l_ddl     CLOB;",
         "  l_exists  NUMBER;",
         "  l_out     CLOB;",
+        *_PLSQL_SOURCE_LINE_VARS,
         "BEGIN",
         "  DBMS_OUTPUT.ENABLE(NULL);",
         *_plsql_identity_lines("l_id"),
@@ -182,11 +218,7 @@ def _render_fetch_objects_driver(
             lines.extend([
                 "  l_src := EMPTY_CLOB();",
                 "  DBMS_LOB.CREATETEMPORARY(l_src, TRUE);",
-                "  FOR r IN (SELECT text FROM ALL_SOURCE",
-                f"             WHERE OWNER = {q_schema} AND TYPE = {q_type} AND NAME = {q_name}",
-                "             ORDER BY line) LOOP",
-                "    DBMS_LOB.APPEND(l_src, TO_CLOB(r.text));",
-                "  END LOOP;",
+                *_plsql_read_source_lines(q_schema, q_type, q_name, "l_src"),
                 "  l_item.put('source', l_src);",
                 "  DBMS_LOB.FREETEMPORARY(l_src);",
             ])
@@ -333,6 +365,11 @@ def _format_ddl_owner_relative(text: str, object_type: str, source_schema: str) 
     return updated
 
 
+def _ends_with_slash_line(text: str) -> bool:
+    """Whether the last line is the '/' that ends a PL/SQL unit; a comment's closing */ is not one."""
+    return text.rstrip().rsplit("\n", 1)[-1].strip() == "/"
+
+
 def _format_source_as_ddl(object_type: str, object_name: str, schema: str, src: str) -> str:
     if not isinstance(src, str) or not src.strip():
         raise ReleaseError(f"{schema}.{object_name} ({object_type}) was not found or has empty source")
@@ -340,11 +377,23 @@ def _format_source_as_ddl(object_type: str, object_name: str, schema: str, src: 
     if not re.match(r"(?is)^\s*CREATE\b", cleaned):
         cleaned = "CREATE OR REPLACE " + cleaned.lstrip()
     if object_type in {"PACKAGE", "PACKAGE BODY", "PROCEDURE", "FUNCTION", "TRIGGER", "TYPE", "TYPE BODY"}:
-        if not cleaned.rstrip().endswith("/"):
+        if not _ends_with_slash_line(cleaned):
             cleaned += "\n/"
     elif not cleaned.rstrip().endswith(";"):
         cleaned += ";"
     return cleaned + "\n"
+
+
+def _view_semicolon_outside_comment(text: str) -> str:
+    """Move the ';' that DBMS_METADATA puts behind a view to its own line when the view ends in a '--' comment.
+
+    Seen live 2026-12-24: "... -- last;" is all comment, so SQLcl kept waiting for the end and the step failed.
+    """
+    text = text.rstrip()
+    tail = [match[0] for match in _SQL_COMMENT_OR_STRING_RE.finditer(text) if match.end() == len(text)]
+    if text.endswith(";") and tail and tail[0].startswith("--"):
+        return text[:-1] + "\n;"
+    return text
 
 
 def _format_collected_sql(object_type: str, object_name: str, schema: str, item: Mapping[str, Any]) -> str:
@@ -358,10 +407,10 @@ def _format_collected_sql(object_type: str, object_name: str, schema: str, item:
             if _TRIGGER_DISABLE_TAIL_RE.search(text):
                 if not text.endswith(";"):
                     text += ";"
-            elif not text.endswith("/"):
+            elif not _ends_with_slash_line(text):
                 text += "\n/"
-        elif object_type == "VIEW" and not text.endswith((";", "/")):
-            text += ";"
+        elif object_type == "VIEW":
+            text = _view_semicolon_outside_comment(text if text.endswith((";", "/")) else text + ";")
         text = _format_ddl_owner_relative(text, object_type, schema)
         return text + "\n"
     src = item.get("source")

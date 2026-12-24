@@ -18,6 +18,7 @@ from unittest.mock import patch
 from scripts import dev_test_core_types
 from scripts.db_targets import Target
 from scripts.dev_test_bindings import RenderContext
+from scripts.dev_test_checks import CHECK_ID_RE, validate_check_query
 from scripts.dev_test_core import (
     BUILTIN_SCENARIO_IDS,
     builtin_suite,
@@ -25,6 +26,7 @@ from scripts.dev_test_core import (
 )
 from scripts.dev_test_core_types import (
     _check_identities,
+    _read_compiler_settings,
     run_compiler_settings,
     run_datatype_roundtrip,
 )
@@ -34,6 +36,7 @@ from scripts.dev_test_evidence import (
     make_object_name,
 )
 from scripts.dev_test_manifest import Suite, select_scenarios
+from scripts.read_only_query import prepare_query
 from scripts.schema_catalog import ObjectDefinition, ObjectKey, SchemaInventory, SchemaSnapshot
 from scripts.sqlcl_session import SqlclResult
 
@@ -123,6 +126,10 @@ class DevTestCoreTypesTests(unittest.TestCase):
         )
 
     def _check_report(self, query_checks: list[Any], *, passed: bool = True) -> Any:
+        # The rules run_checks applies before it opens a session.
+        for check in query_checks:
+            self.assertIsNotNone(CHECK_ID_RE.fullmatch(check.id), check.id)
+            validate_check_query(check.sql)
         identity = self._catalog_identity()
         results = [
             {"id": check.id, "expected": check.expected,
@@ -141,8 +148,7 @@ class DevTestCoreTypesTests(unittest.TestCase):
             "columns": [
                 "PLSQL_OPTIMIZE_LEVEL", "PLSQL_CODE_TYPE", "PLSQL_DEBUG",
                 "PLSQL_WARNINGS", "NLS_LENGTH_SEMANTICS", "PLSCOPE_SETTINGS",
-                "CCFLAGS_STATUS", "PLSQL_CCFLAGS", "CONTAINER_ID",
-                "CONTAINER_NAME", "EDITION", "DATABASE_VERSION",
+                "CCFLAGS_STATUS", "PLSQL_CCFLAGS",
             ],
             "rows": [{
                 "PLSQL_OPTIMIZE_LEVEL": "2",
@@ -153,10 +159,6 @@ class DevTestCoreTypesTests(unittest.TestCase):
                 "PLSCOPE_SETTINGS": "IDENTIFIERS:NONE",
                 "CCFLAGS_STATUS": "NULL" if ccflags is None else "VALUE",
                 "PLSQL_CCFLAGS": ccflags,
-                "CONTAINER_ID": "3",
-                "CONTAINER_NAME": "FREEPDB1",
-                "EDITION": "ORA$BASE",
-                "DATABASE_VERSION": "23.4",
             }],
             "identity": self._catalog_identity(),
         }
@@ -223,7 +225,7 @@ class DevTestCoreTypesTests(unittest.TestCase):
             (
                 chk
                 for chk in scenarios_by_id["datatype-roundtrip"].requirements["checks"]
-                if "DBMS_DB_VERSION.VERSION" in chk.get("sql", "")
+                if chk.get("id") == "req-sql-boolean-23ai"
             ),
             None,
         )
@@ -232,7 +234,12 @@ class DevTestCoreTypesTests(unittest.TestCase):
             "datatype-roundtrip must preflight the Oracle 23ai SQL BOOLEAN requirement",
         )
         self.assertEqual(1, boolean_version_check.get("expected"))
-        self.assertIn("DBMS_DB_VERSION.VERSION >= 23", boolean_version_check.get("sql", ""))
+        self.assertIn(">= 23", boolean_version_check.get("sql", ""))
+        # Seen live 2026-12-24: a package constant is not allowed in SQL (ORA-06553), so the scenario was always blocked.
+        for scenario in scenarios_by_id.values():
+            for chk in (*scenario.requirements["checks"], *scenario.checks):
+                self.assertNotIn("DBMS_DB_VERSION", chk["sql"])
+                validate_check_query(chk["sql"])
         self.assertTrue(
             any("ALL_PLSQL_OBJECT_SETTINGS" in chk.get("sql", "") for chk in cs_sc.requirements["checks"]),
             "compiler-settings missing accessible compiler-metadata requirement",
@@ -829,12 +836,29 @@ class DevTestCoreTypesTests(unittest.TestCase):
         self.assertIn("settings", result.get("error", "").lower())
         self.assertFalse(any(call.kwargs.get("phase") == "postconditions" for call in check_mock.call_args_list))
 
+    def test_checks_that_never_ran_give_their_own_reason(self) -> None:
+        report = SimpleNamespace(
+            passed=False, complete=False, results=(), coverage={"sessions": 0},
+            errors=({"code": "CHECK_UNAVAILABLE", "message": "check id must use lowercase kebab-case"},),
+        )
+        with self.assertRaisesRegex(RuntimeError, "Checks did not verify identity.*: check id must use lowercase kebab-case"):
+            _check_identities(report, self.target, self._catalog_identity())
+
+    # Seen live 2026-12-24: the query gate refused this query, so the scenario always ended UNKNOWN.
+    def test_the_compiler_settings_query_passes_the_query_gate(self) -> None:
+        with patch("scripts.dev_test_core_types.read_rows", return_value=self._compiler_settings_readback(None)) as read_rows:
+            _read_compiler_settings(self.target, "CS_PROC", self.context, self.run, None, self._catalog_identity())
+        query = read_rows.call_args.args[1]
+        prepare_query(query)
+        self.assertNotIn("DBMS_DB_VERSION", query)
+        self.assertIs(True, read_rows.call_args.kwargs["full_identity"])
+
     def test_compiler_settings_scope_drift_stops_before_recompile(self) -> None:
         """The settings readback must match the container captured for the fixture."""
         self._freeze_test_inputs()
         proc_name = make_object_name(self.run.object_prefix, "CS_PROC")
         readback = self._compiler_settings_readback(None)
-        readback["rows"][0]["CONTAINER_ID"] = "4"
+        readback["identity"]["container_id"] = "4"
         step_calls: list[str] = []
 
         def step(_target: Target, _scenario: Any, value: Mapping[str, Any], *_args: Any, **_kwargs: Any) -> dict[str, Any]:
@@ -858,10 +882,7 @@ class DevTestCoreTypesTests(unittest.TestCase):
         self.assertEqual(result["status"], "UNKNOWN")
         self.assertEqual(step_calls, ["create-stored-unit"])
         self.assertIn("scope", result.get("error", "").lower())
-        settings_query = read_rows.call_args.args[1]
-        self.assertIn("SYS_CONTEXT('USERENV', 'CON_ID')", settings_query)
-        self.assertIn("SYS_CONTEXT('USERENV', 'CURRENT_EDITION_NAME')", settings_query)
-        self.assertIn("DBMS_DB_VERSION.VERSION", settings_query)
+        self.assertIs(True, read_rows.call_args.kwargs["full_identity"])
 
     # -----------------------------------------------------------------------
     # 6. Full compiler settings execution adapter tests

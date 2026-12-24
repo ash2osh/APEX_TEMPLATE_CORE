@@ -212,6 +212,8 @@ $scratchPath = Join-Path $repoRoot "scratch"
 [System.IO.Directory]::CreateDirectory($scratchPath) | Out-Null
 $stagingPath = Join-Path $scratchPath ("db-backup-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path (Join-Path $stagingPath "scripts") | Out-Null
+# The generated driver runs in the staging directory and calls this script for code with a source line over 4,000 bytes.
+Copy-Item -LiteralPath (Join-Path $repoRoot "scripts/backup_db_long_lines.sql") -Destination (Join-Path $stagingPath "scripts")
 
 try {
   $locationPushed = $false

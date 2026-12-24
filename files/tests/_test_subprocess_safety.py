@@ -133,3 +133,10 @@ def interrupt_process_group(process: subprocess.Popen, settle: float = INTERRUPT
         raise ValueError("settle must not be negative")
     time.sleep(settle)
     os.killpg(process.pid, signal.SIGINT)
+
+
+def commit_apps(root) -> None:
+    """Make a fixture folder a Git checkout with its apps/ committed; production takes committed source only."""
+    identity = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
+    for arguments in (("init", "-q"), ("add", "apps"), (*identity, "commit", "-q", "-m", "app")):
+        subprocess.run(["git", *arguments], cwd=root, check=True, capture_output=True)

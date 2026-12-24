@@ -411,6 +411,26 @@ class TestRenderReport(unittest.TestCase):
         with self.assertRaises((ValueError, KeyError)):
             render_report(r, "pdf")
 
+    def test_text_and_markdown_name_the_reason_of_a_scenario_that_did_not_pass(self) -> None:
+        r = _minimal_report(scenario_ids=["sc-1", "sc-2", "sc-3"])
+        r["scenarios"] = [
+            _scenario_record("sc-1", "BLOCKED", False),
+            {**_scenario_record("sc-2", "UNKNOWN"), "error": "settings query refused\nsecond line with row data"},
+            _scenario_record("sc-3"),
+        ]
+        r["prerequisites"] = [
+            {"scenarioId": "sc-1", "checkId": "req-a", "status": "missing", "reason": "ORA-01031: insufficient privileges"},
+            {"scenarioId": "sc-1", "checkId": "req-b", "status": "satisfied"},
+            {"scenarioId": "sc-1", "owner": "HR", "name": "EMP", "type": "TABLE", "status": "missing"},
+        ]
+        for style in ("text", "markdown"):
+            result = render_report(r, style)
+            self.assertRegex(result, r"sc-1.*BLOCKED.*req-a missing: ORA-01031: insufficient privileges")
+            self.assertRegex(result, r"sc-1.*BLOCKED.*HR\.EMP missing")
+            self.assertRegex(result, r"sc-2.*UNKNOWN.*settings query refused")
+            self.assertNotIn("second line", result)
+            self.assertNotIn("req-b", result)
+
     def test_render_text_does_not_include_sensitive_bindings(self) -> None:
         """Console/summary reports do not echo sensitive data."""
         r = _minimal_report()

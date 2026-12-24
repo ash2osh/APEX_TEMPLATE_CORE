@@ -15,8 +15,10 @@ from itertools import groupby
 from pathlib import Path
 from typing import Any
 
+from .db_targets import Target
 from .release_state import (
-    build_partial, clear_partial, partial_has_exact_invalid_names, recorded_execution_plan, write_partial,
+    StateError, build_partial, clear_partial, database_conflicts, failed_prod_path, partial_has_exact_invalid_names,
+    partial_invalid_baseline, resumed_in_plan_order, state_identities, write_failed_record, write_partial,
 )
 from .release_base import (
     BundleStep, INTERRUPTED_MESSAGE, PreflightResult, ReleaseError, ReleaseUsageError, _acquire_release_lock,
@@ -25,13 +27,17 @@ from .release_base import (
 from .release_manifest import _load_env, _resolve_env_file
 from .release_session import (
     _assert_matching_session_identity, _extract_framed_json, _fetch_schema_objects, _format_source_as_ddl,
-    _run_driver, _run_marked_session, _say, _short_error, _source_text_for_hash, _verify_live_identity,
+    _run_marked_session, _say, _short_error, _source_text_for_hash, _view_semicolon_outside_comment,
 )
 from .release_git import _git_create_release_tag, _git_head_sha, _verify_prod_git_clean
 from .release_preflight import _plan_lines, _preflight_bundle
 from .release_drivers import (
-    _invalid_set, _recompile_errors, _recompile_targets, _render_apply_driver, _render_batch_apply_driver,
-    _render_before_invalids_driver, _render_post_apply_driver, _render_recompile_driver, _render_verify_driver,
+    _render_apply_driver, _render_batch_apply_driver,
+    _render_verify_driver,
+)
+from .release_invalids import (
+    _baseline_names_are_exact, _capture_before_invalids, _capture_other_schemas, _check_other_schemas, _code_steps_to_check,
+    _read_post_apply, _recompile_and_check,
 )
 from .release_record import _call_app_deployer, _capture_live_hashes, _invoke_app_deploy, _record_run_state
 
@@ -74,12 +80,19 @@ class RunContext:
     schemas: list[str] = field(default_factory=list)
     targets: Mapping[str, Any] = field(default_factory=dict)
     identities: dict[str, dict[str, str]] = field(default_factory=dict)
+    # Schemas of this environment's profile that the bundle does not list: read before and after, never written to
+    # (only an object this run made stale is recompiled there). See _capture_other_schemas.
+    other_targets: dict[str, Target] = field(default_factory=dict)
+    other_identities: dict[str, dict[str, str]] = field(default_factory=dict)
     fetched_by_schema: Mapping[str, Any] = field(default_factory=dict)
     failures: Sequence[str] = ()
     pinned_step_texts: Mapping[str, str] = field(default_factory=dict)
     materialized_app_dirs: Mapping[int, Path] = field(default_factory=dict)
     patch_sources_by_schema: dict[str, dict[tuple[str, str], str]] = field(default_factory=dict)
     before_invalids: dict[str, set[tuple[str, str]]] = field(default_factory=dict)
+    # Objects a failed run left invalid: they were valid before it, so a repeated run still counts them as new.
+    left_invalid: dict[str, set[tuple[str, str]]] = field(default_factory=dict)
+    unchecked_schemas: dict[str, str] = field(default_factory=dict)  # schemas without a step that could not be read
     after_invalids: dict[str, set[tuple[str, str]]] = field(default_factory=dict)
     new_invalids: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     recompiled: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
@@ -106,6 +119,12 @@ class RunContext:
     apply_started: bool = False
     outcome: str = "FAILED"
     error_message: str | None = None
+
+    def target_of(self, schema: str) -> Target:
+        return self.targets[schema] if schema in self.targets else self.other_targets[schema]
+
+    def con_name_of(self, schema: str) -> str | None:
+        return (self.identities.get(schema) or self.other_identities.get(schema) or {}).get("con_name")
 
 
 def _phase_preflight(ctx: RunContext) -> None:
@@ -144,6 +163,9 @@ def _phase_preflight(ctx: RunContext) -> None:
         _say(line)
     for note in ctx.pre.gate_notes:
         _say(f"  NOTE: {note}")
+    if ctx.pre.partial is not None and ctx.pre.failed_record is None:
+        _say(f"  NOTE: --full does not compare with the failed run of {ctx.pre.partial.get('at')}: an object that run left "
+             "invalid counts as invalid before this one. Use --full only on a database restored since then.")
     ctx.manifest = ctx.pre.manifest
     ctx.manifest_baseline = json.loads(json.dumps(ctx.manifest))
     ctx.steps = ctx.pre.steps
@@ -239,9 +261,13 @@ def _phase_backup(ctx: RunContext) -> None:
                         obj = backed.get((obj_type, obj_name)) or {}
                         raw_ddl = obj.get("ddl")
                         raw_source = obj.get("source")
-                        if isinstance(raw_ddl, str) and raw_ddl.strip():
+                        # GET_DDL damages a character at byte 4,000 of a long line; the source read as bytes does not.
+                        damaged = "\ufffd" in str(raw_ddl) and isinstance(raw_source, str) and "\ufffd" not in raw_source
+                        if isinstance(raw_ddl, str) and raw_ddl.strip() and not (damaged and raw_source.strip()):
                             backup_format = "ddl"
                             content = raw_ddl.replace("\r\n", "\n").rstrip("\n") + "\n"
+                            if obj_type == "VIEW":
+                                content = _view_semicolon_outside_comment(content) + "\n"
                         elif (
                             obj_type in {"PACKAGE", "PACKAGE BODY", "PROCEDURE", "FUNCTION", "TRIGGER", "TYPE", "TYPE BODY"}
                             and isinstance(raw_source, str)
@@ -285,186 +311,12 @@ def _phase_backup(ctx: RunContext) -> None:
         ctx.timings["backup"] = round(time.monotonic() - t1, 3)
 
 
-def _baseline_names_are_exact(ctx: RunContext) -> bool:
-    """False when the baseline came from an older partial record, which holds the names in upper case."""
-    return not ctx.pre.resume_baseline or partial_has_exact_invalid_names(ctx.pre.partial or {})
-
-
-def _new_invalid_objects(ctx: RunContext, schema: str, after: set[tuple[str, str]]) -> list[tuple[str, str]]:
-    """The objects invalid now that were not invalid before the run."""
-    before = ctx.before_invalids[schema]
-    if _baseline_names_are_exact(ctx):
-        return sorted(after - before)
-    # ASHARIF 2026-12-23: an older record cannot tell "my_view" from MY_VIEW, so it is compared without letter case.
-    folded = {(obj_type, name.upper()) for obj_type, name in before}
-    return sorted(item for item in after if (item[0], item[1].upper()) not in folded)
-
-
-def _describe_new_invalid(item: tuple[str, str], failed: Mapping[tuple[str, str], str]) -> str:
-    """Describe one new invalid object: TYPE NAME, tagged when the recompile tried it and it stayed invalid."""
-    text = f"{item[0]} {item[1]}"
-    if item not in failed:
-        return text
-    reason = f"; Oracle: {failed[item]}" if failed[item] else ""
-    return f"{text} (still invalid after a recompile{reason})"
-
-
-def _check_post_apply(ctx: RunContext, schema: str, post_payload: Mapping[str, Any], schema_code_steps: Sequence[BundleStep]) -> None:
-    """Refuse compile errors, new invalid objects and code objects that are missing or not VALID."""
-    code_errors = post_payload.get("errors") or []
-    if code_errors:
-        formatted_errs = [
-            f"{e.get('objectType')} {e.get('objectName')} L{e.get('line')}:{e.get('position')}: {e.get('text')}"
-            for e in code_errors
-        ]
-        raise ReleaseError(f"Compilation errors in {schema}:\n  - " + "\n  - ".join(formatted_errs))
-
-    code_warnings = post_payload.get("warnings") or []
-    if code_warnings:
-        ctx.warnings_by_schema[schema] = list(code_warnings)
-
-    after_set = _invalid_set(post_payload.get("invalids") or [])
-    delta = _new_invalid_objects(ctx, schema, after_set)
-    ctx.after_invalids[schema] = after_set
-    ctx.new_invalids[schema] = delta
-    if delta:
-        failed = ctx.recompile_failed.get(schema, {})
-        names = ", ".join(_describe_new_invalid(item, failed) for item in delta)
-        raise ReleaseError(f"New invalid objects appeared in {schema}: {names}")
-
-    expected_map = {
-        (str(item.get("objectType", "")).upper(), str(item.get("objectName", "")).upper()): str(
-            item.get("status", "")
-        ).upper()
-        for item in (post_payload.get("expectedObjects") or [])
-        if isinstance(item, dict)
-    }
-    unique_expected = list(
-        dict.fromkeys((s.object_type, s.object_name) for s in schema_code_steps if s.object_type and s.object_name)
-    )
-    missing_expected = [
-        f"{obj_type} {obj_name}"
-        for obj_type, obj_name in unique_expected
-        if (obj_type, obj_name) not in expected_map
-    ]
-    if missing_expected:
-        raise ReleaseError(
-            f"Expected code object(s) missing in {ctx.targets[schema].schema} after apply: "
-            + ", ".join(missing_expected)
-        )
-    non_valid_expected = [
-        f"{obj_type} {obj_name} ({expected_map[(obj_type, obj_name)]})"
-        for obj_type, obj_name in unique_expected
-        if expected_map[(obj_type, obj_name)] != "VALID"
-    ]
-    if non_valid_expected:
-        raise ReleaseError(
-            f"Expected code object(s) not VALID in {ctx.targets[schema].schema} after apply: "
-            + ", ".join(non_valid_expected)
-        )
-
-
-def _read_post_apply(ctx: RunContext, schema: str, code_steps: Sequence[BundleStep], run_name: str) -> Mapping[str, Any]:
-    """Read ALL_ERRORS and the invalid objects of one schema in a read-only session."""
-    driver_sql = _render_post_apply_driver(
-        ctx.targets[schema],
-        code_steps,
-        confirm_target=ctx.confirm_target,
-        preflight_con_name=ctx.identities[schema].get("con_name"),
-    )
-    output = _run_driver(
-        ctx.runner,
-        ctx.targets[schema],
-        ctx.tmp_path / f"{run_name}-{schema}",
-        "release-post-apply.sql",
-        driver_sql,
-        phase="postconditions",
-        environ=ctx.values,
-    )
-    return _extract_framed_json(output, "POST_APPLY")
-
-
-def _recompile_and_check(
-    ctx: RunContext, schema: str, post_payload: Mapping[str, Any], code_steps: Sequence[BundleStep]
-) -> None:
-    """Check one schema after apply; first recompile, once, the objects this run made invalid.
-
-    ASHARIF 2026-12-22: replacing a package spec leaves its dependents INVALID although they compile. Objects that were
-    already invalid before the run are never touched, and an object that does not compile still refuses the run.
-    """
-    _say(f"  Checking {schema}: compile errors and new invalid objects")
-    after_set = _invalid_set(post_payload.get("invalids") or [])
-    stale = _new_invalid_objects(ctx, schema, after_set)
-    # ASHARIF 2026-12-23: the figures are set before the recompile session, so a failure in it does not report 0
-    ctx.after_invalids[schema] = after_set
-    ctx.new_invalids[schema] = stale
-    # Only the types the recompile statements cover are tried; the others are never named as recompiled.
-    tried = _recompile_targets(stale)
-    if tried and not post_payload.get("errors"):
-        driver_sql = _render_recompile_driver(
-            ctx.targets[schema],
-            tried,
-            confirm_target=ctx.confirm_target,
-            preflight_con_name=ctx.identities[schema].get("con_name"),
-        )
-        _say(f"  {schema}: recompiling {len(tried)} object(s) this run made invalid: "
-             + ", ".join(f"{t} {n}" for t, n in tried))
-        output = _run_driver(
-            ctx.runner,
-            ctx.targets[schema],
-            ctx.tmp_path / f"recompile-{schema}",
-            "release-recompile.sql",
-            driver_sql,
-            phase="apply",
-            environ=ctx.values,
-        )
-        if "RELEASE_RECOMPILE_DONE" not in set(output.splitlines()):
-            raise ReleaseError(f"Recompile did not emit RELEASE_RECOMPILE_DONE for {schema}")
-        errors = _recompile_errors(output, tried)
-        post_payload = _read_post_apply(ctx, schema, code_steps, "post-recompile")
-        still_invalid = _invalid_set(post_payload.get("invalids") or [])
-        ctx.recompiled[schema] = [item for item in tried if item not in still_invalid]
-        ctx.recompile_failed[schema] = {item: errors.get(item, "") for item in tried if item in still_invalid}
-    _check_post_apply(ctx, schema, post_payload, code_steps)
-    _say(f"  {schema}: no compile errors, no new invalid objects")
-
-
-def _capture_before_invalids(ctx: RunContext, schema: str) -> None:
-    # ASHARIF 2026-12-03: resume compares against the observation made before the first write.
-    if schema in ctx.before_invalids:
-        return
-    # Read the invalid-object baseline in its own read-only session before any DDL runs (see _render_apply_driver).
-    before_sql = _render_before_invalids_driver(
-        ctx.targets[schema],
-        confirm_target=ctx.confirm_target,
-        preflight_con_name=ctx.identities[schema].get("con_name"),
-    )
-    before_output = _run_driver(
-        ctx.runner,
-        ctx.targets[schema],
-        ctx.tmp_path / f"before-invalids-{schema}",
-        "release-before-invalids.sql",
-        before_sql,
-        phase="preconditions",
-        environ=ctx.values,
-    )
-    before_payload = _extract_framed_json(before_output, "BEFORE_INVALID")
-    before_identity = _verify_live_identity(before_payload.get("identity") or {}, ctx.targets[schema])
-    _assert_matching_session_identity(
-        before_identity,
-        ctx.identities[schema],
-        schema=schema,
-        phase="preconditions",
-        confirm_target=ctx.confirm_target,
-    )
-    ctx.before_invalids[schema] = _invalid_set(before_payload.get("invalids") or [])
-
-
 def _apply_one_schema(ctx: RunContext, schema: str) -> None:
     """One schema: a read-only baseline session, then one apply session."""
     schema_apply_steps = [s for s in ctx.steps if s.schema == schema and s.section in {"ddl", "code", "ords"}]
-    schema_code_steps = [s for s in schema_apply_steps if s.section == "code"]
+    schema_code_steps = _code_steps_to_check(ctx, schema)
     _capture_before_invalids(ctx, schema)
+    _capture_other_schemas(ctx)
     driver_sql = _render_apply_driver(
         ctx.targets[schema],
         schema_apply_steps,
@@ -473,8 +325,10 @@ def _apply_one_schema(ctx: RunContext, schema: str) -> None:
         preflight_con_name=ctx.identities[schema].get("con_name"),
         patch_sources=ctx.patch_sources_by_schema[schema],
         step_texts=ctx.pinned_step_texts,
+        check_steps=schema_code_steps,
     )
     positions = {s.rel_file: i for i, s in enumerate(schema_apply_steps, 1)}
+    ctx.apply_started = True
     output = _run_marked_session(
         ctx.runner,
         ctx.targets[schema],
@@ -494,12 +348,14 @@ def _apply_one_schema(ctx: RunContext, schema: str) -> None:
         if marker not in output_lines:
             raise ReleaseError(f"Apply missing step completion marker {marker} for {schema}")
     _recompile_and_check(ctx, schema, _extract_framed_json(output, "POST_APPLY"), schema_code_steps)
+    _check_other_schemas(ctx)
 
 
 def _apply_schema_batches(ctx: RunContext, apply_schemas: list[str]) -> None:
     """Capture baselines, apply consecutive same-schema batches, then check each touched schema."""
     for schema in apply_schemas:
         _capture_before_invalids(ctx, schema)
+    _capture_other_schemas(ctx)
 
     # 4b. Execute strictly by phase (ddl -> code -> ords), grouping consecutive same-schema steps.
     batch_num = 0
@@ -519,6 +375,7 @@ def _apply_schema_batches(ctx: RunContext, apply_schemas: list[str]) -> None:
                 patch_sources=ctx.patch_sources_by_schema[batch_schema],
                 step_texts=ctx.pinned_step_texts,
             )
+            ctx.apply_started = True
             batch_output = _run_marked_session(
                 ctx.runner,
                 ctx.targets[batch_schema],
@@ -545,21 +402,20 @@ def _apply_schema_batches(ctx: RunContext, apply_schemas: list[str]) -> None:
                     )
 
     # 4c. After all apply phases finish, check ALL_ERRORS and invalid-object delta per schema.
-    check_steps = [s for s in ctx.pre.bundle_steps if s.superseded_by is None] if ctx.resume else ctx.steps
     for schema in apply_schemas:
-        schema_code_steps = [s for s in check_steps if s.schema == schema and s.section == "code"]
+        schema_code_steps = _code_steps_to_check(ctx, schema)
         _recompile_and_check(ctx, schema, _read_post_apply(ctx, schema, schema_code_steps, "post-apply"), schema_code_steps)
+    _check_other_schemas(ctx)
 
 
 def _phase_apply(ctx: RunContext) -> None:
     """Step 4: 01-ddl, then 02-code, then 03-ords, with the invalid-object delta."""
     # Step 4: Execute all 01-ddl -> all 02-code -> all 03-ords (consecutive schema batches) + invalid delta
     _say("[Step 4/6] Apply: 01-ddl, then 02-code, then 03-ords (each 01-ddl file is committed when it finishes)")
-    ctx.apply_started = True
     t2 = time.monotonic()
     try:
-        touched = {step.schema for step in ctx.pre.bundle_steps}
-        check_schemas = [schema for schema in ctx.schemas if schema in touched]
+        # A schema that release.json lists without a step is checked too: listing it says the release concerns it.
+        check_schemas = list(ctx.schemas) if ctx.pre.bundle_steps else []
         if len(check_schemas) == 1 and not ctx.resume and any(s.section != "verify" for s in ctx.steps):
             _apply_one_schema(ctx, check_schemas[0])
         elif check_schemas:
@@ -692,23 +548,34 @@ def _phase_record(ctx: RunContext) -> None:
     ctx.state_written = True
     if ctx.env == "staging":
         ctx.manifest["status"] = "staged"
-    if clear_partial(_safe_bundle_dir(ctx.repo_root, ctx.slug), ctx.env) if ctx.env != "prod" else False:
+    if ctx.env == "prod":
+        failed_prod_path(ctx.repo_root, ctx.slug).unlink(missing_ok=True)
+    elif clear_partial(_safe_bundle_dir(ctx.repo_root, ctx.slug), ctx.env):
         ctx.partial_status = "cleared"
         _say(f"  Removed {ctx.partial_rel}: the release is now fully applied on {ctx.env}")
 
 
 def _write_partial_record(ctx: RunContext, error: str) -> None:
-    """Keep the 01-ddl steps that finished, so `--resume` can skip them next time (DEV and staging only)."""
-    # ASHARIF 2026-11-25: keep the 01-ddl steps that finished, so `--resume` can skip them next time.
-    if ctx.apply_started and ctx.pre is not None and ctx.env in ("dev", "staging"):
+    """Keep what a failed run did: the finished 01-ddl steps for `--resume` (DEV and staging), and in every environment
+    the objects that were invalid before it, so a repeated run cannot take what this one broke for an old problem."""
+    if ctx.apply_started and ctx.pre is not None:
         ddl_files = {s.rel_file for s in ctx.pre.steps if s.section == "ddl"}
-        finished_ddl = [rel for rel in ctx.pre.current_shas if rel in ctx.finished_steps and rel in ddl_files]
+        finished_ddl = [
+            rel for rel in ctx.pre.current_shas if ctx.env != "prod" and rel in ctx.finished_steps and rel in ddl_files
+        ]
         plan = ctx.pre.execution_plan
-        if ctx.resumed_files and (
-            recorded_execution_plan(ctx.pre.partial) != plan
-            or ctx.resumed_files != ctx.pre.ddl_files[:len(ctx.resumed_files)]
+        if ctx.resumed_files and not resumed_in_plan_order(
+            ctx.pre.partial, plan, ctx.resumed_files, [step.rel_file for step in ctx.pre.superseded], ctx.pre.skipped
         ):
             plan = None
+        # A schema this run did not get to read keeps what the failed run before it recorded.
+        earlier = ctx.pre.failed_record or {}
+        kept = {schema: identity for schema, identity in (earlier.get("identities") or {}).items()
+                if schema not in ctx.before_invalids and schema in (earlier.get("beforeInvalids") or {})}
+        try:
+            kept_invalids = partial_invalid_baseline(earlier, kept)
+        except StateError:
+            kept, kept_invalids = {}, {}
         partial = build_partial(
             slug=ctx.slug,
             env=ctx.env,
@@ -718,17 +585,27 @@ def _write_partial_record(ctx: RunContext, error: str) -> None:
             at=_utc_now(),
             commit=ctx.release_commit,
             error=_short_error(error),
-            identities=ctx.identities,
-            before_invalids=ctx.before_invalids,
+            identities={**ctx.identities, **ctx.other_identities},
+            before_invalids={**kept_invalids, **ctx.before_invalids},
             execution_plan=plan,
-            exact_invalid_names=_baseline_names_are_exact(ctx),
+            exact_invalid_names=_baseline_names_are_exact(ctx) and (not kept or partial_has_exact_invalid_names(earlier)),
         )
-        if partial["steps"]:
-            try:
+        partial["identities"] = {**kept, **partial["identities"]}
+        # A run without --resume that stopped before it finished a file did not undo what the failed run before it
+        # finished on this database, so --resume can still use that.
+        if not partial["steps"] and earlier.get("steps") and not database_conflicts(
+            earlier.get("identities"), state_identities(ctx.identities)
+        ):
+            partial.update(steps=earlier["steps"], executionPlan=earlier.get("executionPlan"))
+        # Also without a finished step: the first file may have changed the database before the statement that failed.
+        try:
+            if ctx.env == "prod":
+                write_failed_record(failed_prod_path(ctx.repo_root, ctx.slug), "prod", partial)
+            else:
                 write_partial(_safe_bundle_dir(ctx.repo_root, ctx.slug), ctx.env, partial)
                 ctx.partial_status = f"written ({len(partial['steps'])} finished 01-ddl step(s))"
-            except OSError as write_exc:
-                ctx.partial_status = f"not written ({write_exc})"
+        except OSError as write_exc:
+            ctx.partial_status = f"not written ({write_exc})"
 
 
 def _write_run_report(ctx: RunContext) -> None:
@@ -779,6 +656,13 @@ def _write_run_report(ctx: RunContext) -> None:
             f"`USER={ident['session_user']}`, before_invalid={len(ctx.before_invalids.get(schema, ()))}, "
             f"after_invalid={len(ctx.after_invalids.get(schema, ()))}, new_invalid={len(ctx.new_invalids.get(schema, ()))}"
         )
+    for schema in ctx.other_identities:
+        report_lines.append(
+            f"- `{schema}` (no step in this bundle): before_invalid={len(ctx.before_invalids.get(schema, ()))}, "
+            f"after_invalid={len(ctx.after_invalids.get(schema, ()))}, new_invalid={len(ctx.new_invalids.get(schema, ()))}"
+        )
+    report_lines.extend(f"- `{schema}`: not checked for objects this run may break: {reason}"
+                        for schema, reason in ctx.unchecked_schemas.items())
     for schema, items in ctx.recompiled.items():
         if items:
             report_lines.append(f"- `{schema}` recompiled after apply: " + ", ".join(f"`{t} {n}`" for t, n in items))
@@ -820,7 +704,13 @@ def _write_run_report(ctx: RunContext) -> None:
             print(f"Also commit the removal of {ctx.partial_rel} (if it was committed).")
     else:
         print(f"Release {ctx.slug} -> {ctx.env} failed. Report: {ctx.report_path}", file=sys.stderr)
-        if ctx.partial_status.startswith("written"):
+        if ctx.partial_status.startswith("written (0 "):
+            print(
+                f"{ctx.partial_rel} keeps which objects were invalid before this run, so the next run still reports "
+                "what this one broke.",
+                file=sys.stderr,
+            )
+        elif ctx.partial_status.startswith("written"):
             print(
                 f"Finished 01-ddl steps are recorded in {ctx.partial_rel}. Fix the failing file, then rerun "
                 f"with --resume to skip them (without --resume every step runs again).",

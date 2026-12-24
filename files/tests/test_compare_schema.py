@@ -1,10 +1,12 @@
 import unittest
 
+from scripts import compare_schema
 from scripts.schema_catalog import ObjectDefinition, ObjectKey, SchemaInventory, SchemaSnapshot
 from scripts.compare_schema import (
     Selection,
     compare_snapshots,
     parse_exact_selector,
+    render_report,
     select_objects,
     validate_selector_inputs,
 )
@@ -228,6 +230,73 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(report.exit_code, 2)
         self.assertTrue(any(item["code"] == "SELF_COMPARISON" for item in report.selection["errors"]))
 
+    def test_a_missing_definition_is_named_and_a_failed_snapshot_is_reported_once(self) -> None:
+        source_inv = inventory("APP_DEV", "DEVDB", [("P", "PROCEDURE", {}), ("Q", "PROCEDURE", {})])
+        target_inv = inventory("APP_STAGE", "STAGEDB", [("P", "PROCEDURE", {}), ("Q", "PROCEDURE", {})])
+        keys = (("P", "PROCEDURE"), ("Q", "PROCEDURE"))
+        failed = {"code": "SNAPSHOT_UNAVAILABLE", "side": "source", "message": "ORA-20992"}
+        report = compare_snapshots(snap(source_inv, []), snap(target_inv, []), Selection(keys, (failed,)))
+        text = render_report(report, "text")
+        self.assertIn("UNKNOWN/UNSUPPORTED [SNAPSHOT_UNAVAILABLE] source: ORA-20992", text)
+        self.assertIn("UNKNOWN/UNSUPPORTED [MISSING_SELECTED_DEFINITION] target PROCEDURE P: ", text)
+        self.assertNotIn("[MISSING_SELECTED_DEFINITION] source", text)
+        self.assertEqual(report.exit_code, 2)
+
+    def test_an_object_whose_definition_was_not_read_is_not_called_missing_or_extra(self) -> None:
+        source_inv = inventory("APP_DEV", "DEVDB", [("T1", "TABLE", {}), ("T2", "TABLE", {})])
+        target_inv = inventory("APP_STAGE", "STAGEDB", [("T1", "TABLE", {}), ("T3", "TABLE", {})])
+        keys = (("T1", "TABLE"), ("T2", "TABLE"), ("T3", "TABLE"))
+        failed = {"code": "SNAPSHOT_UNAVAILABLE", "side": "source", "message": "ORA-20992"}
+        report = compare_snapshots(
+            snap(source_inv, []), snap(target_inv, [table("APP_STAGE", "T1"), table("APP_STAGE", "T3")]),
+            Selection(keys, (failed,)),
+        )
+        self.assertEqual([item["name"] for item in report.differences if item["kind"] == "EXTRA_ON_TARGET"], ["T3"])
+        self.assertEqual(report.exit_code, 2)
+
+    # ALL_OBJECTS lists no constraint, and a generated index has another name in each database.
+    def test_a_constraint_or_generated_index_of_an_unread_table_is_not_called_missing(self) -> None:
+        def part(name: str, kind: str, generated: str) -> ObjectDefinition:
+            ddl = {"CONSTRAINT": f'ALTER TABLE "APP_DEV"."T1" ADD CONSTRAINT "{name}" PRIMARY KEY ("ID")',
+                   "INDEX": f'CREATE UNIQUE INDEX "APP_DEV"."{name}" ON "APP_DEV"."T1" ("ID")'}[kind]
+            return ObjectDefinition(ObjectKey("APP_DEV", name, kind), {"table_name": "T1", "generated": generated}, ddl, (), True)
+
+        source_inv = inventory("APP_DEV", "DEVDB", [("T1", "TABLE", {}), ("SYS_C001", "INDEX", {})])
+        target_inv = inventory("APP_STAGE", "STAGEDB", [("T1", "TABLE", {}), ("SYS_C009", "INDEX", {})])
+        parts = [part("SYS_C001", "INDEX", "Y"), part("SYS_C001", "CONSTRAINT", "GENERATED NAME"), part("T1_PK", "CONSTRAINT", "USER NAME")]
+        failed = {"code": "SNAPSHOT_UNAVAILABLE", "side": "target", "message": "ORA-20992"}
+        for read, errors, expected in (
+            ([], (failed,), []),
+            ([table("APP_STAGE", "T1")], (failed,), []),  # the snapshot stopped after the table
+            ([], (), []),
+            # Everything was read: the parts are missing, and SYS_C009 belongs to a table that was not selected.
+            ([table("APP_STAGE", "T1")], (), [("SYS_C001", "CONSTRAINT"), ("SYS_C001", "INDEX"), ("T1_PK", "CONSTRAINT")]),
+        ):
+            with self.subTest(read=len(read), errors=len(errors)):
+                report = compare_snapshots(
+                    snap(source_inv, [table("APP_DEV", "T1"), *parts]), snap(target_inv, read), Selection((("T1", "TABLE"),), errors))
+                missing = [(item["name"], item["object_type"]) for item in report.differences if item["kind"] == "MISSING_ON_TARGET"]
+                self.assertEqual(sorted(missing), expected)
+
+    # Found in the second review of 2026-12-24: every object that was not selected counted as "not read".
+    def test_an_index_missing_on_the_target_is_reported_although_another_table_has_one_of_that_name(self) -> None:
+        def index(owner: str) -> ObjectDefinition:
+            return ObjectDefinition(ObjectKey(owner, "ORDERS_I", "INDEX"), {"table_name": "ORDERS"},
+                                    f'CREATE INDEX "{owner}"."ORDERS_I" ON "{owner}"."ORDERS" ("ID")', (), True)
+
+        rows = [("ORDERS", "TABLE", {}), ("ORDERS_I", "INDEX", {}), ("ORDERS_OLD", "TABLE", {})]
+        for source_parts, target_parts, kind in (
+            ([index("APP_DEV")], [], "MISSING_ON_TARGET"), ([], [index("APP_STAGE")], "EXTRA_ON_TARGET"),
+        ):
+            with self.subTest(kind):
+                report = compare_snapshots(
+                    snap(inventory("APP_DEV", "DEVDB", rows), [table("APP_DEV", "ORDERS"), *source_parts]),
+                    snap(inventory("APP_STAGE", "STAGEDB", rows), [table("APP_STAGE", "ORDERS"), *target_parts]),
+                    Selection((("ORDERS", "TABLE"),), ()),
+                )
+                self.assertEqual([(item["kind"], item["name"]) for item in report.differences], [(kind, "ORDERS_I")])
+                self.assertEqual(report.exit_code, 1)
+
     def test_self_comparison_does_not_report_missing_selected_definitions(self) -> None:
         source_inv = inventory("APP_DEV", "DEVDB", [("T", "TABLE", {})])
         target_inv = inventory("APP_DEV", "DEVDB", [("T", "TABLE", {})])
@@ -239,6 +308,24 @@ class ComparisonTests(unittest.TestCase):
         self.assertFalse(report.coverage["complete"])
         self.assertEqual([item["code"] for item in report.differences], ["SELF_COMPARISON"])
         self.assertFalse(any(item["code"] == "MISSING_SELECTED_DEFINITION" for item in report.differences))
+
+
+class EnvironmentReportTextTests(unittest.TestCase):
+    # Seen live 2026-12-24: 14,204 of the 14,304 lines of a compare-env report were identical public synonyms.
+    def test_identical_records_are_counted_in_text_and_listed_in_json(self) -> None:
+        side = {"environment": "dev", "schema": "APP"}
+        identical = [{"classification": "identical", "section": "synonyms", "name": f"PUBLIC.S{n}"} for n in range(1200)]
+        report = {
+            "source": side, "target": side, "readiness": "ready", "exit_code": 0, "blockers": [], "notCompared": [],
+            "differences": [{"classification": "different", "section": "tables", "name": "T1", "fields": ["status"]}],
+            "identical": [{"classification": "identical", "section": "roles", "name": "R1"}, *identical],
+        }
+        text = compare_schema.render_environment_report(report, "text")
+        self.assertIn("  different: tables T1 (fields: status)", text)
+        self.assertIn("  roles: 1\n  synonyms: 1200\n  (--format json lists each one)", text)
+        self.assertNotIn("PUBLIC.S1", text)
+        self.assertIn("- synonyms: 1200", compare_schema.render_environment_report(report, "markdown"))
+        self.assertIn("PUBLIC.S1199", compare_schema.render_environment_report(report, "json"))
 
 
 if __name__ == "__main__":

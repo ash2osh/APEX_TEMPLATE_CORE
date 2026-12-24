@@ -23,6 +23,7 @@ Read-only except `--install-hook`.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -159,6 +160,28 @@ def test_modules_to_run(paths: Sequence[str], root: Path = ROOT) -> list[str]:
     return sorted({*changed_test_files(paths, root), *contract})
 
 
+def cannot_run_reason(path: str, root: Path = ROOT) -> str | None:
+    """Why unittest cannot run this test module: a shared helper that is gone, or no unittest class at all.
+
+    The post-clone cleanup removes the template's tests and their helpers. A later upgrade can bring a new template
+    test that imports such a helper, and a project may write its own tests for another runner.
+    """
+    text = (root / path).read_text(encoding="utf-8", errors="replace")
+    try:
+        shipped = set(json.loads((root / ".template-lock.json").read_text(encoding="utf-8")).get("files") or ())
+    except (OSError, ValueError, AttributeError, TypeError):
+        shipped = set()
+    for name in re.findall(r"(?m)^(?:import|from)[ \t]+([A-Za-z_]\w*)", text):
+        if not name.startswith("_") and f"tests/{name}.py" not in shipped:
+            continue  # not a helper of the template: a library, or a module of the project
+        places = (root / "tests" / f"{name}.py", root / "tests" / name, root / f"{name}.py", root / name)
+        if name not in sys.stdlib_module_names and not any(place.exists() for place in places):
+            return f"it needs tests/{name}.py, which this project removed; remove the test as well, or restore the helper"
+    if "unittest" not in text and not re.search(r"(?m)^class[ \t]+\w+[ \t]*\([^)]*\w", text):
+        return "it holds no unittest class; run it with the project's own test runner"
+    return None
+
+
 def is_template_checkout(root: Path = ROOT) -> bool:
     """A template carries .core-stamp.json. A downstream project has .template-lock.json, even if it inherited the stamp."""
     return (root / ".core-stamp.json").is_file() and not (root / ".template-lock.json").exists()
@@ -284,7 +307,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         untracked = git_lines("ls-files", "--others", "--exclude-standard", "--", *UNTRACKED_CHECKED_DIRS)
         results.append(("Untracked files", untracked_step(untracked)))
     changed_tests = set(changed_test_files(paths, ROOT))
+    not_run = 0
     for test in test_modules_to_run(paths, ROOT):
+        reason = cannot_run_reason(test, ROOT) if (ROOT / ".template-lock.json").exists() else None
+        if reason:
+            print(f"note: {test} was not run: {reason}", flush=True)
+            not_run += 1
+            continue
         label = f"Changed test {test}" if test in changed_tests else f"Contract test {test}"
         results.append((label, step(label, [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", Path(test).name, "-v"])))
     # A template carries the shared core files with a stamp. Editing one of them in the template fails here:
@@ -301,6 +330,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("some checks failed; fix them before pushing", flush=True)
         print("CHECKS FAILED: " + "; ".join(failed), flush=True)
         return 1
+    if not_run:
+        print(f"all checks passed, but {not_run} test file{'s were' if not_run > 1 else ' was'} not run "
+              "(see the notes above)", flush=True)
+        return 0
     print("all checks passed; CI also runs the full suite on Linux, Windows and macOS", flush=True)
     return 0
 

@@ -21,6 +21,10 @@ STATE_SCHEMA_VERSION = 1
 STATE_DIR = "state"
 STATE_ENVIRONMENTS = ("dev", "staging", "prod")
 
+# ASHARIF 2026-12-24: `team.sh export` writes these two into the app folder and the template's .gitignore leaves them
+# out of Git. They describe this checkout, not the app: production deploys the commit, which never holds them.
+LOCAL_APP_FILES = ("apex-team-export.json", "deployments/default.json")
+
 
 class StateError(Exception):
     """A state file that cannot be trusted (corrupt, wrong bundle or environment)."""
@@ -58,7 +62,10 @@ def app_dir_conflict(repo_root: Path, app_id: int) -> str | None:
 
 
 def app_source_sha256(repo_root: Path, app_id: int, app_dir: Path | None = None) -> str:
-    """Fingerprint of an app's source tree: sorted relative paths and bytes. No source → sha256 of nothing."""
+    """Fingerprint of an app's source tree: sorted relative paths and bytes. No source → sha256 of nothing.
+
+    LOCAL_APP_FILES are left out, so an app folder and the commit that production deploys give the same value.
+    """
     digest = hashlib.sha256()
     dirs = [app_dir] if app_dir is not None else _app_dirs(repo_root, app_id)
     for base in dirs:
@@ -67,6 +74,8 @@ def app_source_sha256(repo_root: Path, app_id: int, app_dir: Path | None = None)
             key=lambda p: p.relative_to(base).as_posix(),
         )
         for path in files:
+            if path.relative_to(base).as_posix() in LOCAL_APP_FILES:
+                continue
             rel = path.relative_to(base).as_posix().encode("utf-8")
             data = path.read_bytes()
             digest.update(len(rel).to_bytes(8, "big") + rel)
@@ -220,6 +229,36 @@ def recorded_execution_plan(
     return [step for step in plan if step["file"] not in skip]
 
 
+def plan_extends(recorded: list[dict[str, str]], plan: list[dict[str, str]]) -> bool:
+    """Whether `plan` keeps the recorded steps in their order and only adds steps at the end of a section.
+
+    04-verify is left out: every run executes all of it.
+    """
+    for section in dict.fromkeys(step["section"] for step in recorded if step["section"] != "verify"):
+        old = [step for step in recorded if step["section"] == section]
+        if [step for step in plan if step["section"] == section][: len(old)] != old:
+            return False
+    return True
+
+
+def resumed_in_plan_order(
+    partial: Mapping[str, Any] | None, plan: list[dict[str, str]], resumed: list[str], superseded: Iterable[str] = (),
+    skipped: Iterable[str] = (),
+) -> bool:
+    """Whether the 01-ddl files a failed run finished are the first ones of `plan`, in the order that run used.
+
+    `skipped` files this run did not finish itself come from an earlier successful run, so before the failed one.
+    """
+    recorded = recorded_execution_plan(partial, superseded)
+    if recorded is None or not (partial or {}).get("steps", {}).keys() <= {step["file"] for step in plan}:
+        return False
+    finished = set(resumed)
+    before = set(skipped) - finished
+    earlier = [step["file"] for step in recorded if step["section"] == "ddl" and step["file"] in finished]
+    ran = [step["file"] for step in plan if step["section"] == "ddl" and step["file"] not in before]
+    return earlier == resumed == ran[: len(resumed)]
+
+
 # ASHARIF 2026-11-30: a superseded step is never applied, so it is neither a mismatch nor a drift candidate.
 def staging_mismatches(
     current: Mapping[str, str],
@@ -284,8 +323,11 @@ def merge_state(
     """New state after a successful run: applied files updated, skipped ones kept, removed ones dropped.
 
     A superseded file (ASHARIF 2026-11-30) is never applied here: its earlier record is kept unchanged and
-    no record is added for it.
+    no record is added for it. Without a proven execution_plan the order recorded before stays, or null when there is
+    none, so a later run cannot take this record for one that is older than the plan itself.
     """
+    if execution_plan is None:
+        execution_plan = (previous or {}).get("executionPlan")
     applied_set = set(applied)
     old_steps = (previous or {}).get("steps") or {}
     steps: dict[str, Any] = {}
@@ -308,7 +350,7 @@ def merge_state(
         "slug": slug,
         "env": env,
         "lastRun": dict(run),
-        **({"executionPlan": execution_plan} if execution_plan is not None else {}),
+        "executionPlan": execution_plan,
         "steps": steps,
         "apps": apps,
     }
@@ -318,6 +360,13 @@ def merge_state(
 # state/<env>.partial.json. state/<env>.json still describes successful runs only; the
 # partial record is read only by `release run --resume` and deleted after a successful run.
 PARTIAL_KIND = "partial"
+# Production never resumes, but a repeated run must still compare with the invalid objects from before the failed one.
+FAILED_PROD_DIR = "release-failed"
+
+
+def failed_prod_path(repo_root: Path, slug: str) -> Path:
+    """The Git-ignored record a failed production run leaves; it holds no step to resume."""
+    return repo_root / "scratch" / FAILED_PROD_DIR / f"{slug}-prod.json"
 
 
 def partial_path(bundle_dir: Path, env: str) -> Path:
@@ -328,8 +377,15 @@ def partial_path(bundle_dir: Path, env: str) -> Path:
 
 def load_partial(bundle_dir: Path, slug: str, env: str) -> dict[str, Any] | None:
     """Read state/<env>.partial.json, or None when no failed run left one."""
-    path = partial_path(bundle_dir, env)
-    label = f"releases/{slug}/{STATE_DIR}/{env}.partial.json"
+    return _load_failed_record(partial_path(bundle_dir, env), f"releases/{slug}/{STATE_DIR}/{env}.partial.json", slug, env)
+
+
+def load_failed_prod(repo_root: Path, slug: str) -> dict[str, Any] | None:
+    path = failed_prod_path(repo_root, slug)
+    return _load_failed_record(path, path.relative_to(repo_root).as_posix(), slug, "prod")
+
+
+def _load_failed_record(path: Path, label: str, slug: str, env: str) -> dict[str, Any] | None:
     for candidate in (path.parent, path):
         if candidate.is_symlink():
             raise StateError(f"{label}: symlinks are not allowed")
@@ -455,8 +511,29 @@ def partial_invalid_baseline(partial: Mapping[str, Any], schemas: Iterable[str])
     return result
 
 
+def failed_run_baseline(
+    record: Mapping[str, Any] | None, live: Mapping[str, Mapping[str, str]]
+) -> dict[str, set[tuple[str, str]]]:
+    """The invalid objects from before a failed run, for each schema whose record names the same live database."""
+    if record is None:
+        return {}
+    recorded = record.get("identities")
+    result: dict[str, set[tuple[str, str]]] = {}
+    for schema, identity in live.items():
+        if database_conflicts(recorded, {schema: identity}):
+            continue
+        try:
+            result.update(partial_invalid_baseline(record, [schema]))
+        except StateError:
+            continue
+    return result
+
+
 def write_partial(bundle_dir: Path, env: str, partial: Mapping[str, Any]) -> Path:
-    path = partial_path(bundle_dir, env)
+    return write_failed_record(partial_path(bundle_dir, env), env, partial)
+
+
+def write_failed_record(path: Path, env: str, partial: Mapping[str, Any]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(partial, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=f".{env}.partial.", suffix=".tmp", dir=path.parent)

@@ -315,6 +315,21 @@ def _frame_positions(output: str, marker: str, suffix: str) -> list[tuple[int, i
     return matches
 
 
+_SCOPE_FIELDS = ("container_id", "container_name", "edition", "database_version")
+
+
+def _scope_lines(marker: str) -> tuple[str, ...]:
+    """Driver lines that print the database scope the way the catalog and check payloads report it."""
+    return (
+        "VARIABLE roq_version VARCHAR2(30)",
+        "BEGIN :roq_version := TO_CHAR(DBMS_DB_VERSION.VERSION) || '.' || TO_CHAR(DBMS_DB_VERSION.RELEASE); END;",
+        "/",
+        f"SELECT '{marker}_S:' || NVL(SYS_CONTEXT('USERENV', 'CON_ID'), '0') || '|' || "
+        "NVL(SYS_CONTEXT('USERENV', 'CON_NAME'), 'NON-CDB') || '|' || "
+        "NVL(SYS_CONTEXT('USERENV', 'CURRENT_EDITION_NAME'), '<NONEDITIONED>') || '|' || :roq_version FROM DUAL;",
+    )
+
+
 def read_rows(
     target: Target,
     sql: str,
@@ -323,8 +338,13 @@ def read_rows(
     *,
     max_rows: int,
     runner: Callable = run_sqlcl,
+    full_identity: bool = False,
 ) -> dict:
-    """Execute a bounded read-only query in a fresh session and return structured rows and evidence."""
+    """Execute a bounded read-only query in a fresh session and return structured rows and evidence.
+
+    With full_identity the returned identity also holds the container, edition and database version, read by the
+    driver itself: the query gate does not let a query ask for them.
+    """
     if type(max_rows) is not int or not 1 <= max_rows <= _MAX_READ_ROWS:
         raise ValueError(f"max_rows must be an integer between 1 and {_MAX_READ_ROWS}")
     if not _target_is_dev(target):
@@ -414,6 +434,7 @@ def read_rows(
         target_identity_check,
         f"PROMPT {marker}_IDENTITY_BEGIN",
         identity_query,
+        *(_scope_lines(marker) if full_identity else ()),
         f"PROMPT {marker}_IDENTITY_END",
     ]
     if variable_lines:
@@ -488,6 +509,12 @@ def read_rows(
     identity_text = output[identity_begin[1] : identity_end[0]]
     identity_lines = [line.strip() for line in identity_text.splitlines() if line.strip()]
     prefix = marker + "_I:"
+    scope_parts: list[str] = []
+    if full_identity:
+        scope_line = identity_lines.pop() if len(identity_lines) == 2 else ""
+        scope_parts = scope_line.removeprefix(marker + "_S:").split("|")
+        if not scope_line.startswith(marker + "_S:") or len(scope_parts) != len(_SCOPE_FIELDS) or not all(scope_parts):
+            raise RuntimeError("Target identity frame does not hold the container, edition and database version")
     if len(identity_lines) != 1 or not identity_lines[0].startswith(prefix):
         raise RuntimeError("Target identity frame is invalid")
     identity_parts = identity_lines[0][len(prefix) :].split("|")
@@ -508,6 +535,7 @@ def read_rows(
         "db_name": identity_parts[2],
         "db_unique_name": identity_parts[3],
         "service_name": identity_parts[4],
+        **dict(zip(_SCOPE_FIELDS, scope_parts, strict=False)),
     }
 
     csv_text = output[data_begin[1] : data_end[0]]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import tempfile
 import unittest
 from collections.abc import Mapping
@@ -159,6 +160,29 @@ class DevTestRuntimeTests(unittest.TestCase):
     # -----------------------------------------------------------------------
     # 1. read_rows tests
     # -----------------------------------------------------------------------
+
+    def test_read_rows_reads_the_whole_identity_on_request(self) -> None:
+        def runner(_target: Target, driver_path: Path, run_dir: Path, **_kwargs: Any) -> SqlclResult:
+            content = driver_path.read_text(encoding="utf-8")
+            self.assertIn("DBMS_DB_VERSION.VERSION", content)
+            marker = re.search(r"PROMPT (ROQ_[0-9a-f]+)_IDENTITY_BEGIN", content).group(1)
+            self.assertLess(content.index(f"'{marker}_S:'"), content.index(f"PROMPT {marker}_IDENTITY_END"))
+            return SqlclResult(0, (
+                f"{marker}_IDENTITY_BEGIN\n{marker}_I:DEMO|DEMO|FREEPDB1|FREEPDB1|freepdb1\n{scope.format(marker)}"
+                f"{marker}_IDENTITY_END\n{marker}_DATA_BEGIN\n\"ONE\"\n1\n{marker}_DATA_END\n{marker}_SUCCESS\n"
+            ), run_dir)
+
+        scope = "{}_S:3|FREEPDB1|ORA$BASE|23.0\n"
+        query = "SELECT 1 AS one FROM dual"
+        result = read_rows(self.target, query, self.context, self.run, max_rows=1, runner=runner, full_identity=True)
+        self.assertEqual({
+            "session_user": "DEMO", "current_schema": "DEMO", "db_name": "FREEPDB1", "db_unique_name": "FREEPDB1",
+            "service_name": "freepdb1", "container_id": "3", "container_name": "FREEPDB1", "edition": "ORA$BASE",
+            "database_version": "23.0",
+        }, result["identity"])
+        for scope in ("", "{}_S:3|FREEPDB1||23.0\n", "{}_S:3|FREEPDB1\n"):
+            with self.subTest(scope=scope), self.assertRaisesRegex(RuntimeError, "identity"):
+                read_rows(self.target, query, self.context, self.run, max_rows=1, runner=runner, full_identity=True)
 
     def test_read_rows_success(self) -> None:
         def fake_runner(

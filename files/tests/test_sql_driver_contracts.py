@@ -276,6 +276,55 @@ class BackupDbTriggerSequenceSqlTests(unittest.TestCase):
         self.assertIn("LOWER('&&object_scope') = 'tables'", check)
         self.assertIn("NOT REGEXP_LIKE(object_name, '^[A-Za-z0-9_$#]+$')", check)
 
+    def test_object_types_that_are_not_mirrored_are_named_on_the_console(self) -> None:
+        after_manifest = self.source[self.source.index("SPOOL database/&&spool_schema/&&manifest_file"):]
+        note = after_manifest[after_manifest.index("SPOOL OFF"):]
+        self.assertIn("'NOTE: not in this copy, '", note)
+        self.assertNotIn("SPOOL database", note)
+        for object_type, scope in (("TYPE", "code"), ("TYPE BODY", "code"), ("MATERIALIZED VIEW", "tables"), ("INDEX", "tables")):
+            with self.subTest(type=object_type):
+                self.assertRegex(note, rf"'{scope}'[^;]*'{object_type}'")
+        self.assertIn("ON OVERFLOW TRUNCATE", note)
+        self.assertIn("'&&object_prefixes' IN ('*', '%')", note)
+
+    def test_views_are_exported_with_the_semicolon_outside_a_last_line_comment(self) -> None:
+        view = next(s for s in generated_driver_selects(self.source) if "views/" in s)
+        self.assertIn("REGEXP_REPLACE(DBMS_METADATA.GET_DDL(''VIEW''", view)
+        self.assertIn("''(--[^'' || CHR(10) || '']*)'' || CHR(59) || ''[[:space:]]*$''", view)
+
+    def test_code_with_a_line_that_all_source_cuts_goes_through_the_mending_export(self) -> None:
+        for folder, meta_type, source_type in (
+            ("packages/", "PACKAGE_SPEC", "PACKAGE"), ("packages/", "PACKAGE_BODY", "PACKAGE BODY"),
+            ("procedures/", "PROCEDURE", "PROCEDURE"), ("functions/", "FUNCTION", "FUNCTION"),
+        ):
+            with self.subTest(type=meta_type):
+                select = next(s for s in generated_driver_selects(self.source)
+                              if folder in s and f"GET_DDL(''{meta_type}''" in s)
+                self.assertIn(f"@scripts/backup_db_long_lines.sql {meta_type} ", select)
+                self.assertIn("LENGTHB(long_line.text) = 4000", select)
+                self.assertIn(f"long_line.type = '{source_type}'", select)
+
+    def test_the_place_of_a_cut_is_counted_in_the_units_of_a_clob(self) -> None:
+        # A character outside the basic plane is one character of a VARCHAR2 and two units of a CLOB.
+        text = (ROOT / "scripts" / "backup_db_long_lines.sql").read_text(encoding="utf-8")
+        self.assertIn("l_cut := l_cut + LENGTH2(l_before);", text)
+
+    def test_both_wrappers_put_the_mending_script_where_the_driver_runs(self) -> None:
+        # The driver runs in a staging directory, so a script it calls must be there too.
+        self.assertIn('cp -- "$REPO_ROOT/scripts/backup_db_long_lines.sql" "$STAGING_DIR/scripts/"',
+                      (ROOT / "scripts" / "backup_db.sh").read_text(encoding="utf-8"))
+        self.assertIn('Copy-Item -LiteralPath (Join-Path $repoRoot "scripts/backup_db_long_lines.sql") -Destination (Join-Path $stagingPath "scripts")',
+                      (ROOT / "scripts" / "backup_db.ps1").read_text(encoding="utf-8-sig"))
+
+    def test_every_reader_of_get_ddl_mends_cut_lines_the_same_way(self) -> None:
+        def body(name: str) -> str:
+            text = (ROOT / "scripts" / name).read_text(encoding="utf-8")
+            start = text.index("  PROCEDURE mend_cut_lines(")
+            return text[start:text.index("  END mend_cut_lines;", start)]
+
+        self.assertEqual(body("backup_db_long_lines.sql"), body("schema_catalog.sql"))
+        self.assertIn("mend_cut_lines(l_ddl_local, p_owner, p_type, p_name)", (ROOT / "scripts" / "schema_catalog.sql").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

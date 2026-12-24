@@ -34,7 +34,7 @@ PWSH = _test_subprocess_safety.working_pwsh()
 FAKE = Path(__file__).resolve().parent / "fake_ords_sql.py"
 
 SQL_FILES = (
-    "backup_db.sql", "doctor.sql", "doctor_ords.sql", "verify_db_access.sql", "verify_ords_access.sql",
+    "backup_db.sql", "backup_db_long_lines.sql", "doctor.sql", "doctor_ords.sql", "verify_db_access.sql", "verify_ords_access.sql",
     "ords_export.sql", "ords_export_run.sql", "ords_export_skip.sql", "ords_inventory.sql", "ords_export.py",
     "backup_manifest.py",
 ) + (("apex_compatibility.py", "sqlcl_version.py") if APEX_26_2 else ())

@@ -8,12 +8,15 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from .release_base import BundleStep, ReleaseError, _GIT_ENV_DROP, _is_reparse_or_symlink, _parse_json_object_bytes
+from .release_base import (
+    BundleStep, ReleaseError, SECTION_DIRS, _GIT_ENV_DROP, _is_reparse_or_symlink, _parse_json_object_bytes, _resolve_section_file,
+)
 from .release_manifest import _load_and_validate_manifest
+from .release_state import LOCAL_APP_FILES, text_sha256
 
 
 def _git_run(repo_root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
@@ -52,6 +55,47 @@ def _git_cat_file_blob(repo_root: Path, commit: str, repo_rel: str) -> bytes:
         detail = proc.stderr.decode("utf-8", "replace").strip() or f"exit {proc.returncode}"
         raise ReleaseError(f"cannot read {repo_rel} from Git commit {commit[:12]}: {detail}")
     return proc.stdout
+
+
+def _staged_order_from_git(repo_root: Path, slug: str, state: Mapping[str, Any]) -> list[dict[str, str]] | None:
+    """The order staging ran the recorded steps in, read from release.json at the commits the record names.
+
+    ASHARIF 2026-12-24: for a record without a step order (older than that rule, or written by adopt). None when Git
+    cannot show it: a commit is gone, or a file was not committed yet when it ran.
+    """
+    runs: dict[tuple[str, bool], tuple[str, dict[str, str]]] = {}
+    for rel_file, entry in (state.get("steps") or {}).items():
+        commit, at, sha = (entry.get(key) if isinstance(entry, dict) else None for key in ("commit", "at", "sha256"))
+        if not (isinstance(at, str) and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40,64}", str(commit))):
+            return None
+        run = (str(commit), "adopted" in entry)
+        first, files = runs.get(run, (at, {}))
+        runs[run] = (min(first, at), {**files, rel_file: sha})
+    order: list[dict[str, str]] = []
+    for (commit, adopted), (_, files) in sorted(runs.items(), key=lambda run: run[1][0]):
+        rel = f"releases/{slug}/release.json"
+        try:
+            manifest = _parse_json_object_bytes(_git_cat_file_blob(repo_root, commit, rel), rel)
+            for rel_file, sha in files.items():
+                if text_sha256(_git_cat_file_blob(repo_root, commit, f"releases/{slug}/{rel_file}").decode("utf-8")) != sha:
+                    return None
+            # The same rules as for a bundle on disk: a file may leave out its folder, a superseded step does not run,
+            # and 04-verify runs one schema after the other.
+            plan = [
+                {"file": _resolve_section_file(repo_root / "releases" / slug, subdir, step["file"], require_on_disk=False)[0],
+                 "schema": step["schema"], "section": section}
+                for section, subdir in SECTION_DIRS for step in manifest.get(section) or () if step.get("supersededBy") is None
+            ]
+            schemas = list(dict.fromkeys([*(manifest.get("schemas") or ()), *(step["schema"] for step in plan)]))
+            plan.sort(key=lambda step: schemas.index(step["schema"]) if step["section"] == "verify" else -1)
+        except (ReleaseError, OSError, subprocess.SubprocessError, UnicodeDecodeError, KeyError, TypeError, AttributeError):
+            return None
+        if not files.keys() <= {step["file"] for step in plan}:
+            return None
+        # A staging run applied every step release.json had then; adopt recorded only the steps it could prove.
+        known = {step["file"] for step in order}
+        order.extend(step for step in plan if step["file"] not in known and (not adopted or step["file"] in files))
+    return order
 
 
 def _collect_disk_repo_paths(repo_root: Path, rel_dir: str) -> list[str]:
@@ -143,7 +187,9 @@ def _git_ignored_bundle_paths(repo_root: Path, slug: str, rel_paths: Sequence[st
     return _git_ignored_dir_paths(repo_root, f"releases/{slug}", rel_paths)
 
 
-def _git_check_clean_dir(repo_root: Path, rel_dir: str, label: str) -> None:
+def _git_check_clean_dir(repo_root: Path, rel_dir: str, label: str, *, local_files: Sequence[str] = ()) -> None:
+    """Refuse modified, untracked and Git-ignored files under rel_dir; local_files (relative) may be there, ignored."""
+    allowed = {f"{rel_dir}/{name}" for name in local_files}
     status_proc = _git_run(
         repo_root,
         "status",
@@ -156,13 +202,16 @@ def _git_check_clean_dir(repo_root: Path, rel_dir: str, label: str) -> None:
     if status_proc.returncode != 0:
         detail = status_proc.stderr.decode("utf-8", "replace").strip() or f"exit {status_proc.returncode}"
         raise ReleaseError(f"git status failed for {rel_dir}: {detail}")
-    status_out = status_proc.stdout.decode("utf-8", "replace")
+    status_out = "\n".join(
+        line for line in status_proc.stdout.decode("utf-8", "replace").splitlines()
+        if not (line.startswith("!! ") and line[3:].strip().strip('"') in allowed)
+    )
     if status_out.strip():
         raise ReleaseError(
             f"--env prod requires a clean Git working tree for {label} "
             f"(no modified, untracked, or Git-ignored files); commit or remove changes first:\n{status_out.rstrip()}"
         )
-    ignored = _git_ignored_dir_paths(repo_root, rel_dir)
+    ignored = [path for path in _git_ignored_dir_paths(repo_root, rel_dir) if path.strip('"') not in allowed]
     if ignored:
         raise ReleaseError(f"--env prod refuses Git-ignored paths in {label}: {', '.join(ignored)}")
 
@@ -319,7 +368,7 @@ def _resolve_and_materialize_prod_apps(
 
         app_rel = next(iter(commit_roots))
         try:
-            _git_check_clean_dir(repo_root, app_rel, app_rel)
+            _git_check_clean_dir(repo_root, app_rel, app_rel, local_files=LOCAL_APP_FILES)
         except ReleaseError as exc:
             failures.append(str(exc))
             continue
