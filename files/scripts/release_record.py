@@ -163,9 +163,13 @@ def _capture_live_hashes(
 
 
 def _plan_notes(
-    pre: PreflightResult, plan: Sequence[Mapping[str, str]], recorded: Sequence[Mapping[str, str]] | None, *, older_record: bool
+    pre: PreflightResult, plan: Sequence[Mapping[str, str]], recorded: Sequence[Mapping[str, str]] | None, *,
+    older_record: bool, in_order: bool,
 ) -> list[str]:
     """What a staging run that skipped steps did not prove about the order production uses."""
+    if not in_order:
+        return ["the failed run finished its 01-ddl files in another order than release.json has now, so staging did not "
+                "prove this order; production will refuse"]
     if older_record and recorded is None:
         return ["the order staging ran these steps in is not known: the older staging record has none, and Git does not "
                 "show it (the steps were not committed when they ran, or that commit is gone); production will refuse"]
@@ -243,14 +247,16 @@ def _record_run_state(
     older_record = previous is not None and "executionPlan" not in previous
     if previous is not None and older_record:
         previous = {**previous, "executionPlan": _staged_order_from_git(repo_root, slug, previous)}
+    in_order = not pre.resumed or resumed_in_plan_order(pre.partial, plan, pre.resumed, superseded, pre.skipped)
+    if previous is not None and not in_order:
+        previous = {**previous, "executionPlan": None}  # the order before this run does not cover the resumed files
     recorded_plan = recorded_execution_plan(previous, superseded)
-    completed_plan = (
-        (completed == pre.current_shas.keys()
-         and (not pre.resumed or resumed_in_plan_order(pre.partial, plan, pre.resumed, superseded)))
-        or (recorded_plan is not None and plan_extends(recorded_plan, plan))
+    completed_plan = in_order and (
+        completed == pre.current_shas.keys() or (recorded_plan is not None and plan_extends(recorded_plan, plan))
     )
     if env == "staging":
-        for note in _plan_notes(pre, plan, recorded_plan, older_record=older_record and completed != pre.current_shas.keys()):
+        older = older_record and completed != pre.current_shas.keys()
+        for note in _plan_notes(pre, plan, recorded_plan, older_record=older, in_order=in_order):
             print(f"  NOTE: {note}", flush=True)
     new_state = merge_state(
         previous,

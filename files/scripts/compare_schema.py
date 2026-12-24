@@ -377,6 +377,24 @@ def _difference(kind: str, name: str, object_type: str, **details) -> dict:
     return {"kind": kind, "name": name, "object_type": object_type, **details}
 
 
+def _unknown_there(
+    definition: ObjectDefinition, key: tuple[str, str, str], side: SchemaSnapshot, selection: Selection, *, failed: bool
+) -> bool:
+    """Whether `side` may have this object although its definition was not read, so it is not missing there.
+
+    A snapshot that did not fail holds every selected object with its parts. After a failed one only the inventory
+    counts, and that has no constraint and shows a generated index under another name.
+    """
+    if failed and (key[0] == GENERATED_INDEX or definition.key.object_type == "CONSTRAINT"):
+        return True
+    owner, table = str(side.identity.get("current_schema", "")), definition.attributes.get("table_name")
+    names = [key[:2], *([(str(table), "TABLE")] if table else [])]
+    return any(
+        ObjectKey(owner, *name) in side.inventory and ObjectKey(owner, *name) not in side.objects
+        and (failed or name in selection.keys) for name in names
+    )
+
+
 def compare_snapshots(source: SchemaSnapshot, target: SchemaSnapshot, selection: Selection) -> ComparisonReport:
     differences: list[dict] = []
     source_identity = dict(source.identity)
@@ -429,9 +447,9 @@ def compare_snapshots(source: SchemaSnapshot, target: SchemaSnapshot, selection:
     # A selected root present in a complete inventory but absent from its
     # supposedly complete snapshot is an extraction failure, never a missing
     # object claim.
+    # A side whose snapshot failed as a whole has said so above; one line per object would hide that reason.
+    failed_sides = {error.get("side") for error in selection.errors if error.get("code") == "SNAPSHOT_UNAVAILABLE"}
     if not self_comparison:
-        # A side whose snapshot failed as a whole has said so above; one line per object would hide that reason.
-        failed_sides = {error.get("side") for error in selection.errors if error.get("code") == "SNAPSHOT_UNAVAILABLE"}
         for name, object_type in selection.keys:
             for side, snapshot in (("source", source), ("target", target)):
                 if side in failed_sides:
@@ -442,11 +460,6 @@ def compare_snapshots(source: SchemaSnapshot, target: SchemaSnapshot, selection:
                     differences.append(_unknown("MISSING_SELECTED_DEFINITION", "selected object exists in ALL_OBJECTS but its complete DDL was not returned", side=side, name=name, object_type=object_type))
                     coverage["complete"] = False
 
-    # An object the other side has but whose definition was not read is unknown there, not missing or extra.
-    unread_source, unread_target = (
-        {(item.name, item.object_type) for item in snapshot.inventory if item not in snapshot.objects}
-        for snapshot in (source, target)
-    )
     for key in sorted(set(source_index) | set(target_index)):
         source_values = source_index.get(key, [])
         target_values = target_index.get(key, [])
@@ -465,9 +478,13 @@ def compare_snapshots(source: SchemaSnapshot, target: SchemaSnapshot, selection:
                     object_type, source={"owner": source_definition.key.owner, "name": source_definition.key.name, "raw_ddl": source_definition.raw_ddl, "attributes": source_definition.attributes},
                     target={"owner": target_definition.key.owner, "name": target_definition.key.name, "raw_ddl": target_definition.raw_ddl, "attributes": target_definition.attributes},
                 ))
-        for definition, _normalized in [] if key[:2] in unread_target else source_values[paired:]:
+        for definition, _normalized in source_values[paired:]:
+            if _unknown_there(definition, key, target, selection, failed="target" in failed_sides):
+                continue
             differences.append(_difference("MISSING_ON_TARGET", definition.key.name, definition.key.object_type, source={"owner": definition.key.owner, "raw_ddl": definition.raw_ddl}, target=None))
-        for definition, _normalized in [] if key[:2] in unread_source else target_values[paired:]:
+        for definition, _normalized in target_values[paired:]:
+            if _unknown_there(definition, key, source, selection, failed="source" in failed_sides):
+                continue
             differences.append(_difference("EXTRA_ON_TARGET", definition.key.name, definition.key.object_type, source=None, target={"owner": definition.key.owner, "raw_ddl": definition.raw_ddl}))
 
     if not coverage["complete"]:

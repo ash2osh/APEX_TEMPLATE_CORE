@@ -17,8 +17,8 @@ from typing import Any
 
 from .db_targets import Target
 from .release_state import (
-    StateError, build_partial, clear_partial, failed_prod_path, partial_has_exact_invalid_names,
-    partial_invalid_baseline, resumed_in_plan_order, write_failed_record, write_partial,
+    StateError, build_partial, clear_partial, database_conflicts, failed_prod_path, partial_has_exact_invalid_names,
+    partial_invalid_baseline, resumed_in_plan_order, state_identities, write_failed_record, write_partial,
 )
 from .release_base import (
     BundleStep, INTERRUPTED_MESSAGE, PreflightResult, ReleaseError, ReleaseUsageError, _acquire_release_lock,
@@ -328,6 +328,7 @@ def _apply_one_schema(ctx: RunContext, schema: str) -> None:
         check_steps=schema_code_steps,
     )
     positions = {s.rel_file: i for i, s in enumerate(schema_apply_steps, 1)}
+    ctx.apply_started = True
     output = _run_marked_session(
         ctx.runner,
         ctx.targets[schema],
@@ -374,6 +375,7 @@ def _apply_schema_batches(ctx: RunContext, apply_schemas: list[str]) -> None:
                 patch_sources=ctx.patch_sources_by_schema[batch_schema],
                 step_texts=ctx.pinned_step_texts,
             )
+            ctx.apply_started = True
             batch_output = _run_marked_session(
                 ctx.runner,
                 ctx.targets[batch_schema],
@@ -410,7 +412,6 @@ def _phase_apply(ctx: RunContext) -> None:
     """Step 4: 01-ddl, then 02-code, then 03-ords, with the invalid-object delta."""
     # Step 4: Execute all 01-ddl -> all 02-code -> all 03-ords (consecutive schema batches) + invalid delta
     _say("[Step 4/6] Apply: 01-ddl, then 02-code, then 03-ords (each 01-ddl file is committed when it finishes)")
-    ctx.apply_started = True
     t2 = time.monotonic()
     try:
         # A schema that release.json lists without a step is checked too: listing it says the release concerns it.
@@ -564,7 +565,7 @@ def _write_partial_record(ctx: RunContext, error: str) -> None:
         ]
         plan = ctx.pre.execution_plan
         if ctx.resumed_files and not resumed_in_plan_order(
-            ctx.pre.partial, plan, ctx.resumed_files, [step.rel_file for step in ctx.pre.superseded]
+            ctx.pre.partial, plan, ctx.resumed_files, [step.rel_file for step in ctx.pre.superseded], ctx.pre.skipped
         ):
             plan = None
         # A schema this run did not get to read keeps what the failed run before it recorded.
@@ -590,6 +591,12 @@ def _write_partial_record(ctx: RunContext, error: str) -> None:
             exact_invalid_names=_baseline_names_are_exact(ctx) and (not kept or partial_has_exact_invalid_names(earlier)),
         )
         partial["identities"] = {**kept, **partial["identities"]}
+        # A run without --resume that stopped before it finished a file did not undo what the failed run before it
+        # finished on this database, so --resume can still use that.
+        if not partial["steps"] and earlier.get("steps") and not database_conflicts(
+            earlier.get("identities"), state_identities(ctx.identities)
+        ):
+            partial.update(steps=earlier["steps"], executionPlan=earlier.get("executionPlan"))
         # Also without a finished step: the first file may have changed the database before the statement that failed.
         try:
             if ctx.env == "prod":

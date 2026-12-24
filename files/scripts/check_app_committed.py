@@ -19,8 +19,12 @@ LOCAL_APP_FILES = ("apex-team-export.json", "deployments/default.json")
 
 
 def _git(root: Path, *arguments: str) -> subprocess.CompletedProcess[bytes] | None:
+    # A Git hook sets these for its own repository, and they would win over -C.
+    env = {key: value for key, value in os.environ.items()
+           if key not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_NAMESPACE"}}
     try:
-        return subprocess.run(["git", "-C", str(root), *arguments], stdin=subprocess.DEVNULL, capture_output=True, check=False)
+        return subprocess.run(["git", "-C", str(root), *arguments], stdin=subprocess.DEVNULL, capture_output=True, env=env,
+                              check=False)
     except OSError:
         return None  # git is not installed
 
@@ -28,20 +32,30 @@ def _git(root: Path, *arguments: str) -> subprocess.CompletedProcess[bytes] | No
 def uncommitted_files(root: Path, app_dir: Path) -> list[str] | None:
     """Changed, untracked or ignored files of the application folder, or None when Git cannot tell.
 
-    An import takes the folder as it is, so a file that .gitignore hides is installed as well.
+    An import takes the folder as it is, so a file that .gitignore hides is installed as well. Git lists the ignored
+    files of a submodule only from inside it.
     """
     result = _git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--no-renames",
-                  "--", str(app_dir))
+                  "--ignore-submodules=none", "--", str(app_dir))
     top = _git(root, "rev-parse", "--show-toplevel")
-    if result is None or top is None or result.returncode != 0 or top.returncode != 0:
+    index = _git(root, "ls-files", "-z", "--stage", "--full-name", "--", str(app_dir))
+    if result is None or top is None or index is None or result.returncode or top.returncode or index.returncode:
         return None
     base = Path(top.stdout.decode("utf-8", "surrogateescape").rstrip("\r\n"))
+    inner: list[str] = []
+    for entry in index.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        module = base / entry.partition("\t")[2]
+        if entry.startswith("160000 ") and (module / ".git").exists():
+            files = uncommitted_files(module, module)
+            if files is None:
+                return None
+            inner.extend(f"{module.relative_to(base).as_posix()}/{name}" for name in files)
     local = {(app_dir / name).resolve() for name in LOCAL_APP_FILES}
     entries = [entry for entry in result.stdout.decode("utf-8", "backslashreplace").split("\0") if entry]
-    return sorted(
+    return sorted([*inner, *(
         "".join(char if char.isprintable() else ascii(char)[1:-1] for char in entry[3:])
         for entry in entries if not (entry.startswith("!!") and (base / entry[3:]).resolve() in local)
-    )
+    )])
 
 
 def main(argv: list[str] | None = None) -> int:

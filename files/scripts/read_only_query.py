@@ -1098,10 +1098,10 @@ def _failure_text(error: SqlclError, marker: str) -> str:
     if isinstance(error, SqlclTimeout):
         return f"SQLcl did not complete within the limit ({error.timeout_seconds:g} s); the query result is unknown and withheld"
     output = error.output or ""
-    unknown = re.search(r"(?m)^\s*Unknown connection (\S+)", output)
+    rows = re.search(rf"(?m)^{re.escape(marker)}_DATA_BEGIN[ \t]*\r?$", output)
+    unknown = None if rows else re.search(r"(?m)^\s*Unknown connection (\S+)", output)
     if unknown:
         return f"SQLcl has no saved connection named {unknown.group(1)}; correct the name in .env or save the connection"
-    rows = re.search(rf"(?m)^{re.escape(marker)}_DATA_BEGIN[ \t]*\r?$", output)
     if rows:
         output = output[rows.end():]
         block = list(re.finditer(rf"(?m)^Error starting at line\b.*{re.escape(error.run_dir.name)}[\\/]query\.sql", output))
@@ -1111,7 +1111,9 @@ def _failure_text(error: SqlclError, marker: str) -> str:
                 return "SQLcl did not complete; the query result is unknown and withheld"
             return (f"SQLcl printed {code.group(1)} between the rows: a row could not be read, or a value in the result holds "
                     "that text; the result is withheld")
-        output = output[block[-1].end():]
+        # SQLcl repeats the command first, and a literal in it can read like an error too; its report comes after that.
+        report = re.search(r"(?m)^\s*Error report -", output[block[-1].end():])
+        output = output[block[-1].end() + report.end():] if report else ""
     found = re.search(r"(?<![\w-])(ORA-\d{5}|SP2-\d{4}): ?([^\r\n]*)", output)
     if found is None:
         return "SQLcl did not complete; the query result is unknown and withheld"

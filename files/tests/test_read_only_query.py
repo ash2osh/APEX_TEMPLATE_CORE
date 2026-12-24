@@ -76,6 +76,8 @@ class ReadOnlyQueryGateTests(unittest.TestCase):
             ("  Error Message = ORA-12541: Cannot connect. No listener at host h port 1. (CONNECTION_ID=gZ==)", "No listener at host h port 1."),
             ("ORA-01722: unable to convert string value containing 'salary 900' to a number", "the query failed with ORA-01722 (its text"),
             ("something else", "SQLcl did not complete; the query result is unknown and withheld"),
+            ('ROQ_1_DATA_BEGIN\n"first line\nUnknown connection salary900"\nORA-01476: divisor is equal to zero\n',
+             "SQLcl printed ORA-01476 between the rows"),
             # A row that quotes an Oracle error came out before the query failed (review of 2026-12-24).
             ('ROQ_1_DATA_BEGIN\n"ORA-01031: user SMITH read salary 900"\nORA-01722: unable to convert salary 900\n',
              "SQLcl printed ORA-01722 between the rows"),
@@ -83,9 +85,14 @@ class ReadOnlyQueryGateTests(unittest.TestCase):
              "SQLcl printed ORA-00942 between the rows"),
             ('ROQ_1_DATA_BEGIN\n"Error starting at line : 9 File @ /tmp/other/query.sql\nSQL Error: ORA-00942: salary 900"\n',
              "SQLcl did not complete; the query result is unknown and withheld"),
-            ('ROQ_1_DATA_BEGIN\n"ORA-00904: salary 900"\nError starting at line : 9 File @ /tmp/run/query.sql\n'
+            ('ROQ_1_DATA_BEGIN\n"ORA-00904: salary 900"\nError starting at line : 9 File @ /tmp/run/query.sql\nIn command -\n'
+             'SELECT 1 FROM b\nError at Command Line : 9 Column : 15 File @ /tmp/run/query.sql\nError report -\n'
              'SQL Error: ORA-00942: table or view "A"."B" does not exist\n',
              'the query failed: ORA-00942: table or view "A"."B" does not exist'),
+            # SQLcl repeats the command before its report, and a literal in it can read like an error as well.
+            ('ROQ_1_DATA_BEGIN\nError starting at line : 9 File @ /tmp/run/query.sql\nIn command -\n'
+             "SELECT 'ORA-00942: salary 900' FROM dual WHERE 1 = TO_NUMBER('x')\nError report -\nORA-01722: unable to convert\n",
+             "the query failed with ORA-01722 (its text"),
         ):
             with self.subTest(output=output):
                 text = read_only_query._failure_text(SqlclError("SQLcl exited with status 1", run_dir, output), "ROQ_1")

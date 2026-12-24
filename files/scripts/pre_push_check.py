@@ -23,6 +23,7 @@ Read-only except `--install-hook`.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -166,7 +167,13 @@ def cannot_run_reason(path: str, root: Path = ROOT) -> str | None:
     test that imports such a helper, and a project may write its own tests for another runner.
     """
     text = (root / path).read_text(encoding="utf-8", errors="replace")
-    for name in re.findall(r"(?m)^(?:import|from)[ \t]+(_[A-Za-z]\w*)", text):
+    try:
+        shipped = set(json.loads((root / ".template-lock.json").read_text(encoding="utf-8")).get("files") or ())
+    except (OSError, ValueError, AttributeError, TypeError):
+        shipped = set()
+    for name in re.findall(r"(?m)^(?:import|from)[ \t]+([A-Za-z_]\w*)", text):
+        if not name.startswith("_") and f"tests/{name}.py" not in shipped:
+            continue  # not a helper of the template: a library, or a module of the project
         places = (root / "tests" / f"{name}.py", root / "tests" / name, root / f"{name}.py", root / name)
         if name not in sys.stdlib_module_names and not any(place.exists() for place in places):
             return f"it needs tests/{name}.py, which this project removed; remove the test as well, or restore the helper"
@@ -324,7 +331,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("CHECKS FAILED: " + "; ".join(failed), flush=True)
         return 1
     if not_run:
-        print(f"all checks passed, but {not_run} changed test file{'s were' if not_run > 1 else ' was'} not run "
+        print(f"all checks passed, but {not_run} test file{'s were' if not_run > 1 else ' was'} not run "
               "(see the notes above)", flush=True)
         return 0
     print("all checks passed; CI also runs the full suite on Linux, Windows and macOS", flush=True)

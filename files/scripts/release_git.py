@@ -12,7 +12,9 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from .release_base import BundleStep, ReleaseError, _GIT_ENV_DROP, _is_reparse_or_symlink, _parse_json_object_bytes
+from .release_base import (
+    BundleStep, ReleaseError, SECTION_DIRS, _GIT_ENV_DROP, _is_reparse_or_symlink, _parse_json_object_bytes, _resolve_section_file,
+)
 from .release_manifest import _load_and_validate_manifest
 from .release_state import LOCAL_APP_FILES, text_sha256
 
@@ -61,31 +63,38 @@ def _staged_order_from_git(repo_root: Path, slug: str, state: Mapping[str, Any])
     ASHARIF 2026-12-24: for a record without a step order (older than that rule, or written by adopt). None when Git
     cannot show it: a commit is gone, or a file was not committed yet when it ran.
     """
-    runs: dict[str, tuple[str, dict[str, str]]] = {}
+    runs: dict[tuple[str, bool], tuple[str, dict[str, str]]] = {}
     for rel_file, entry in (state.get("steps") or {}).items():
         commit, at, sha = (entry.get(key) if isinstance(entry, dict) else None for key in ("commit", "at", "sha256"))
         if not (isinstance(at, str) and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40,64}", str(commit))):
             return None
-        first, files = runs.get(str(commit), (at, {}))
-        runs[str(commit)] = (min(first, at), {**files, rel_file: sha})
+        run = (str(commit), "adopted" in entry)
+        first, files = runs.get(run, (at, {}))
+        runs[run] = (min(first, at), {**files, rel_file: sha})
     order: list[dict[str, str]] = []
-    for commit, (_, files) in sorted(runs.items(), key=lambda run: run[1][0]):
+    for (commit, adopted), (_, files) in sorted(runs.items(), key=lambda run: run[1][0]):
         rel = f"releases/{slug}/release.json"
         try:
             manifest = _parse_json_object_bytes(_git_cat_file_blob(repo_root, commit, rel), rel)
             for rel_file, sha in files.items():
                 if text_sha256(_git_cat_file_blob(repo_root, commit, f"releases/{slug}/{rel_file}").decode("utf-8")) != sha:
                     return None
+            # The same rules as for a bundle on disk: a file may leave out its folder, a superseded step does not run,
+            # and 04-verify runs one schema after the other.
             plan = [
-                {"file": step["file"], "schema": step["schema"], "section": section}
-                for section in ("ddl", "code", "ords", "verify") for step in manifest.get(section) or ()
+                {"file": _resolve_section_file(repo_root / "releases" / slug, subdir, step["file"], require_on_disk=False)[0],
+                 "schema": step["schema"], "section": section}
+                for section, subdir in SECTION_DIRS for step in manifest.get(section) or () if step.get("supersededBy") is None
             ]
-        except (ReleaseError, OSError, subprocess.SubprocessError, UnicodeDecodeError, KeyError, TypeError):
+            schemas = list(dict.fromkeys([*(manifest.get("schemas") or ()), *(step["schema"] for step in plan)]))
+            plan.sort(key=lambda step: schemas.index(step["schema"]) if step["section"] == "verify" else -1)
+        except (ReleaseError, OSError, subprocess.SubprocessError, UnicodeDecodeError, KeyError, TypeError, AttributeError):
             return None
         if not files.keys() <= {step["file"] for step in plan}:
             return None
+        # A staging run applied every step release.json had then; adopt recorded only the steps it could prove.
         known = {step["file"] for step in order}
-        order.extend(step for step in plan if step["file"] not in known)
+        order.extend(step for step in plan if step["file"] not in known and (not adopted or step["file"] in files))
     return order
 
 

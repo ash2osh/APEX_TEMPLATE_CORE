@@ -254,6 +254,49 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual([item["name"] for item in report.differences if item["kind"] == "EXTRA_ON_TARGET"], ["T3"])
         self.assertEqual(report.exit_code, 2)
 
+    # ALL_OBJECTS lists no constraint, and a generated index has another name in each database.
+    def test_a_constraint_or_generated_index_of_an_unread_table_is_not_called_missing(self) -> None:
+        def part(name: str, kind: str, generated: str) -> ObjectDefinition:
+            ddl = {"CONSTRAINT": f'ALTER TABLE "APP_DEV"."T1" ADD CONSTRAINT "{name}" PRIMARY KEY ("ID")',
+                   "INDEX": f'CREATE UNIQUE INDEX "APP_DEV"."{name}" ON "APP_DEV"."T1" ("ID")'}[kind]
+            return ObjectDefinition(ObjectKey("APP_DEV", name, kind), {"table_name": "T1", "generated": generated}, ddl, (), True)
+
+        source_inv = inventory("APP_DEV", "DEVDB", [("T1", "TABLE", {}), ("SYS_C001", "INDEX", {})])
+        target_inv = inventory("APP_STAGE", "STAGEDB", [("T1", "TABLE", {}), ("SYS_C009", "INDEX", {})])
+        parts = [part("SYS_C001", "INDEX", "Y"), part("SYS_C001", "CONSTRAINT", "GENERATED NAME"), part("T1_PK", "CONSTRAINT", "USER NAME")]
+        failed = {"code": "SNAPSHOT_UNAVAILABLE", "side": "target", "message": "ORA-20992"}
+        for read, errors, expected in (
+            ([], (failed,), []),
+            ([table("APP_STAGE", "T1")], (failed,), []),  # the snapshot stopped after the table
+            ([], (), []),
+            # Everything was read: the parts are missing, and SYS_C009 belongs to a table that was not selected.
+            ([table("APP_STAGE", "T1")], (), [("SYS_C001", "CONSTRAINT"), ("SYS_C001", "INDEX"), ("T1_PK", "CONSTRAINT")]),
+        ):
+            with self.subTest(read=len(read), errors=len(errors)):
+                report = compare_snapshots(
+                    snap(source_inv, [table("APP_DEV", "T1"), *parts]), snap(target_inv, read), Selection((("T1", "TABLE"),), errors))
+                missing = [(item["name"], item["object_type"]) for item in report.differences if item["kind"] == "MISSING_ON_TARGET"]
+                self.assertEqual(sorted(missing), expected)
+
+    # Found in the second review of 2026-12-24: every object that was not selected counted as "not read".
+    def test_an_index_missing_on_the_target_is_reported_although_another_table_has_one_of_that_name(self) -> None:
+        def index(owner: str) -> ObjectDefinition:
+            return ObjectDefinition(ObjectKey(owner, "ORDERS_I", "INDEX"), {"table_name": "ORDERS"},
+                                    f'CREATE INDEX "{owner}"."ORDERS_I" ON "{owner}"."ORDERS" ("ID")', (), True)
+
+        rows = [("ORDERS", "TABLE", {}), ("ORDERS_I", "INDEX", {}), ("ORDERS_OLD", "TABLE", {})]
+        for source_parts, target_parts, kind in (
+            ([index("APP_DEV")], [], "MISSING_ON_TARGET"), ([], [index("APP_STAGE")], "EXTRA_ON_TARGET"),
+        ):
+            with self.subTest(kind):
+                report = compare_snapshots(
+                    snap(inventory("APP_DEV", "DEVDB", rows), [table("APP_DEV", "ORDERS"), *source_parts]),
+                    snap(inventory("APP_STAGE", "STAGEDB", rows), [table("APP_STAGE", "ORDERS"), *target_parts]),
+                    Selection((("ORDERS", "TABLE"),), ()),
+                )
+                self.assertEqual([(item["kind"], item["name"]) for item in report.differences], [(kind, "ORDERS_I")])
+                self.assertEqual(report.exit_code, 1)
+
     def test_self_comparison_does_not_report_missing_selected_definitions(self) -> None:
         source_inv = inventory("APP_DEV", "DEVDB", [("T", "TABLE", {})])
         target_inv = inventory("APP_DEV", "DEVDB", [("T", "TABLE", {})])

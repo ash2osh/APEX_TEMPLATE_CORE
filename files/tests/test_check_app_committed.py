@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import _test_subprocess_safety  # noqa: F401
 
@@ -107,6 +109,45 @@ class CheckAppCommittedTests(unittest.TestCase):
                 code, err = self._run(*arguments)
                 self.assertEqual(code, 0)
                 self.assertIn("NOTE: Git cannot tell whether apps/APP_CODE/100 is committed", err)
+
+    # Found in the second review of 2026-12-24: the outer repository does not list what a submodule ignores.
+    def test_a_file_a_submodule_ignores_is_found_as_well(self) -> None:
+        for name in ("apps/APP_CODE/100", "apps/APP_CODE/100/static-files/lib"):
+            with self.subTest(name), tempfile.TemporaryDirectory() as temporary:
+                self.root = Path(temporary).resolve()
+                self.app = self.root / "apps/APP_CODE/100"
+                inner = self.root / name
+                inner.mkdir(parents=True)
+                (self.app / "application.apx").write_text("app\n", encoding="utf-8", newline="\n")
+                (inner / "lib.js").write_text("x\n", encoding="utf-8", newline="\n")
+                (inner / ".gitignore").write_text("dist/\n", encoding="utf-8", newline="\n")
+                outer, self.root = self.root, inner
+                self._commit()
+                self.root = outer
+                self._commit()
+                self.assertEqual(self._run("--env", "prod"), (0, ""))
+                self._git("config", "diff.ignoreSubmodules", "all")
+                (inner / "lib.js").write_text("changed\n", encoding="utf-8", newline="\n")
+                self.assertEqual(self._run("--env", "prod")[0], 2)
+                self.root = inner
+                self._commit()  # committed in the submodule, but the outer repository still names the commit before
+                self.root = outer
+                self.assertEqual(self._run("--env", "prod")[0], 2)
+                self._git("config", "--unset", "diff.ignoreSubmodules")
+                self._commit()
+                self.assertEqual(self._run("--env", "prod"), (0, ""))
+                (inner / "dist").mkdir()
+                (inner / "dist/bundle.js").write_text("x", encoding="utf-8")
+                code, err = self._run("--env", "prod")
+                self.assertEqual(code, 2)
+                self.assertIn("dist", err)
+
+    def test_a_git_hook_that_names_another_repository_does_not_change_the_answer(self) -> None:
+        self._commit()
+        with tempfile.TemporaryDirectory() as other, mock.patch.dict(
+            os.environ, {"GIT_DIR": str(Path(other) / ".git"), "GIT_WORK_TREE": other, "GIT_INDEX_FILE": str(Path(other) / "i")}
+        ):
+            self.assertEqual(self._run("--env", "prod"), (0, ""))
 
     def test_a_long_list_is_cut(self) -> None:
         self._commit()

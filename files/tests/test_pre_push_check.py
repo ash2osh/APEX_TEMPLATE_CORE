@@ -347,7 +347,7 @@ class ToolStepTests(unittest.TestCase):
         self.assertEqual(["Changed test tests/test_own.py"], [label for label, _ in self.calls if label.startswith("Changed test")])
         self.assertIn("note: tests/test_new.py was not run: it needs tests/_test_subprocess_safety.py, which this project removed", output)
         self.assertIn("note: tests/test_plain.py was not run: it holds no unittest class", output)
-        self.assertIn("all checks passed, but 2 changed test files were not run (see the notes above)", output)
+        self.assertIn("all checks passed, but 2 test files were not run (see the notes above)", output)
         self.assertNotIn("all checks passed;", output)
 
         (self.root / ".template-lock.json").unlink()
@@ -355,6 +355,15 @@ class ToolStepTests(unittest.TestCase):
         self.calls.clear()
         self.run_check([], paths, {"ruff": "/fake/ruff"})
         self.assertEqual(3, len([label for label, _ in self.calls if label.startswith("Changed test")]))
+
+    def test_a_removed_helper_without_an_underscore_is_known_from_the_lock_file(self):
+        (self.root / "tests").mkdir(exist_ok=True)
+        for name, module in (("test_query.py", "fake_sqlcl"), ("test_ours.py", "our_library")):
+            (self.root / "tests" / name).write_text(f"import unittest\nimport {module}\n", encoding="utf-8")
+        (self.root / ".template-lock.json").write_text('{"files": {"tests/fake_sqlcl.py": "0"}}', encoding="utf-8")
+        _, output = self.run_check([], ["tests/test_query.py", "tests/test_ours.py"], {"ruff": "/fake/ruff"})
+        self.assertIn("note: tests/test_query.py was not run: it needs tests/fake_sqlcl.py, which this project removed", output)
+        self.assertEqual(["Changed test tests/test_ours.py"], [label for label, _ in self.calls if label.startswith("Changed test")])
 
     # Found in the review of 2026-12-24: both were skipped although unittest runs them.
     def test_a_downstream_project_runs_a_test_with_its_own_base_class_or_a_private_standard_module(self):

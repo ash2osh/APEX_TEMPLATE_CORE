@@ -243,14 +243,20 @@ def plan_extends(recorded: list[dict[str, str]], plan: list[dict[str, str]]) -> 
 
 def resumed_in_plan_order(
     partial: Mapping[str, Any] | None, plan: list[dict[str, str]], resumed: list[str], superseded: Iterable[str] = (),
+    skipped: Iterable[str] = (),
 ) -> bool:
-    """Whether the 01-ddl files a failed run finished are the first ones of `plan`, in the order that run used."""
+    """Whether the 01-ddl files a failed run finished are the first ones of `plan`, in the order that run used.
+
+    `skipped` files this run did not finish itself come from an earlier successful run, so before the failed one.
+    """
     recorded = recorded_execution_plan(partial, superseded)
     if recorded is None or not (partial or {}).get("steps", {}).keys() <= {step["file"] for step in plan}:
         return False
-    skipped = set(resumed)
-    earlier = [step["file"] for step in recorded if step["section"] == "ddl" and step["file"] in skipped]
-    return earlier == resumed == [step["file"] for step in plan if step["section"] == "ddl"][: len(resumed)]
+    finished = set(resumed)
+    before = set(skipped) - finished
+    earlier = [step["file"] for step in recorded if step["section"] == "ddl" and step["file"] in finished]
+    ran = [step["file"] for step in plan if step["section"] == "ddl" and step["file"] not in before]
+    return earlier == resumed == ran[: len(resumed)]
 
 
 # ASHARIF 2026-11-30: a superseded step is never applied, so it is neither a mismatch nor a drift candidate.
