@@ -46,6 +46,10 @@ def _folder_fields(data: Mapping[str, Any]) -> dict[str, Any]:
     return fields
 
 
+def _folder_counts(data: Mapping[str, Any]) -> dict[str, int]:
+    return {key: len(data[key]) if isinstance(data.get(key), list) else 0 for key in ("ddl", "code", "ords", "verify", "apps")}
+
+
 def _release_folders(repo_root: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """(not deployed, deployed) rows of every folder under releases/, read offline."""
     releases_dir = repo_root / "releases"
@@ -58,25 +62,29 @@ def _release_folders(repo_root: Path) -> tuple[list[dict[str, Any]], list[dict[s
             manifest_path = child / "release.json"
             if not manifest_path.is_file():
                 continue
-            data = _read_json_object(manifest_path, f"releases/{child.name}/release.json")
+            # ASHARIF 2026-12-24: this list opens every session, so one bad release.json must not hide the other folders.
+            unreadable: str | None = None
+            try:
+                data = _read_json_object(manifest_path, f"releases/{child.name}/release.json")
+            except ReleaseError as exc:
+                data, unreadable = {}, str(exc)
+            schemas = data.get("schemas")
             entry = {
-                "slug": data.get("slug", child.name),
+                "slug": child.name,
                 "status": data.get("status", "unknown"),
                 "createdAt": data.get("createdAt"),
                 "deployedAt": data.get("deployedAt"),
                 "deployedTarget": data.get("deployedTarget"),
                 "deployedCommit": data.get("deployedCommit"),
-                "schemas": data.get("schemas", []),
-                "counts": {
-                    "ddl": len(data.get("ddl") or []),
-                    "code": len(data.get("code") or []),
-                    "ords": len(data.get("ords") or []),
-                    "verify": len(data.get("verify") or []),
-                    "apps": len(data.get("apps") or []),
-                },
+                "schemas": [str(name) for name in schemas] if isinstance(schemas, list) else [],
+                "counts": _folder_counts(data),
                 **_folder_fields(data),
                 "superseded": False,
+                "unreadable": unreadable,
             }
+            if unreadable is not None:
+                drafts.append({**entry, "effectiveStatus": "unknown", "notOnStaging": [], "label": f"unreadable: {unreadable}"})
+                continue
             # ASHARIF 2026-11-25: effective status from the files and state/staging.json
             try:
                 _m, list_steps, list_schemas, list_apps, _f = _load_and_validate_manifest(child, child.name)
@@ -104,7 +112,12 @@ def _release_folders(repo_root: Path) -> tuple[list[dict[str, Any]], list[dict[s
 
 def _open_folders(drafts: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     """Folders to offer for new work: a folder whose every step is superseded has nothing left to run."""
-    return [item for item in drafts if item["acceptsChanges"] and not item["superseded"]]
+    return [item for item in drafts if item["acceptsChanges"] and not item["superseded"] and item["unreadable"] is None]
+
+
+def _unreadable_folder_lines(drafts: Sequence[Mapping[str, Any]]) -> list[str]:
+    bad = [item for item in drafts if item["unreadable"] is not None]
+    return ["Unreadable, correct release.json first:", *(f"  - {item['slug']}: {item['unreadable']}" for item in bad)] if bad else []
 
 
 def _folder_detail_lines(item: Mapping[str, Any]) -> list[str]:
@@ -132,9 +145,9 @@ def cmd_list(repo_root: Path, fmt: str) -> int:
     if fmt == "json":
         print(json.dumps({"schemaVersion": SCHEMA_VERSION, "draft": drafts, "deployed": deployed}, indent=2))
         return 0
-    print("\n".join(_open_folder_lines(_open_folders(drafts))))
+    print("\n".join([*_open_folder_lines(_open_folders(drafts)), *_unreadable_folder_lines(drafts)]))
     # A closed folder can still be checked and run; it only takes no new code. A deployed one is locked anyway.
-    closed = [item for item in drafts if not item["acceptsChanges"] or item["superseded"]]
+    closed = [item for item in drafts if item["unreadable"] is None and (not item["acceptsChanges"] or item["superseded"])]
     closed += [item for item in deployed if not item["acceptsChanges"]]
     print("Closed, do not add code:")
     for item in closed:
@@ -304,7 +317,8 @@ def cmd_new(
 ) -> int:
     slug = _validate_slug(raw_slug)
     if not developer_chose_new:
-        print("\n".join(_open_folder_lines(_open_folders(_release_folders(repo_root)[0]))))
+        drafts = _release_folders(repo_root)[0]
+        print("\n".join([*_open_folder_lines(_open_folders(drafts)), *_unreadable_folder_lines(drafts)]))
         raise ReleaseError(
             f"releases/{slug} was not created: ask the developer which folder to use. Show the numbered list above and "
             "wait for the number; add --developer-chose-new only when the developer chose a new folder"
@@ -501,13 +515,15 @@ def cmd_collect(
     _write_json_lf(manifest_path, manifest)
 
     # ASHARIF 2026-11-30: the same object in another open bundle is a warning here; check and run refuse it.
-    for other_slug, other_file in _other_bundle_copies(repo_root, slug, schema, object_type, object_name):
+    # A bundle that shares no environment with this one never meets it, so it is left out.
+    environments = parse_environments(manifest)
+    for other_slug, other_file in _other_bundle_copies(repo_root, slug, schema, object_type, object_name, environments):
         print(
             f"WARNING: {schema}.{object_name} ({object_type}) is also in {other_slug}/{other_file} (not deployed); "
             "if both bundles install it, add supersedes/supersededBy to their code entries or remove one copy",
             file=sys.stderr,
         )
-    deployed_copy = _latest_deployed_copy(repo_root, slug, schema, object_type, object_name)
+    deployed_copy = _latest_deployed_copy(repo_root, slug, schema, object_type, object_name, environments)
     if deployed_copy is not None:
         print(
             f"NOTE: {schema}.{object_name} ({object_type}) was last deployed by {deployed_copy[0]}/{deployed_copy[1]}; "

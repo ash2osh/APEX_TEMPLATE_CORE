@@ -39,21 +39,39 @@ APPLY_OUTPUT = "\n".join([
     "NEUTRALIZE|SUMMARY|4|0",
     "",
 ])
+# The read-only inventory that --apply takes first: everything it is about to change.
+PLAN_OUTPUT = "\n".join([
+    "NEUTRALIZE|IDENT|EB71POD|G5A5C1FE1C978D4_STAGE|DBA_OPS",
+    "NEUTRALIZE|APEX|APEX_240200",
+    "NEUTRALIZE|ROW|JOB|RUNERP|PAY_SADAD|SCHEDULED",
+    "NEUTRALIZE|ROW|JOB|RUNERP|Nightly Mail|SCHEDULED",
+    "NEUTRALIZE|ROW|RUNNING|RUNERP|PAY_SADAD|77",
+    "NEUTRALIZE|ROW|AUTOMATION|130|CUST_MAIL|Muqeem's WS|ACTIVE",
+    "NEUTRALIZE|ROW|ACE|RUNERP|smtp.example.com|25|25|CONNECT",
+    "NEUTRALIZE|ROW|ACE|APEX_240200|api.example.com||443|HTTP",
+    "NEUTRALIZE|END",
+    "",
+])
 EMPTY_INVENTORY = "NEUTRALIZE|IDENT|EB71POD|G5A5C1FE1C978D4_STAGE|DBA_OPS\nNEUTRALIZE|APEX|APEX_240200\nNEUTRALIZE|END\n"
 
 
 class FakeSqlcl:
     """Stands in for run_sqlcl: records each driver it is given and answers with a scripted output."""
 
-    def __init__(self, output: str = EMPTY_INVENTORY, error: Exception | None = None):
+    def __init__(self, output: str = EMPTY_INVENTORY, error: Exception | None = None, plan: str | None = None):
         self.output = output
         self.error = error
+        self.plan = plan  # answer of the read-only session that --apply runs first
+        self.undo_at_apply: list[str] = []  # the undo files on disk when the changing session starts
         self.drivers: list[str] = []
         self.connections: list[str] = []
 
     def __call__(self, target, driver_path, run_dir, **_):
         self.connections.append(target.connection)
         self.drivers.append(Path(driver_path).read_text(encoding="utf-8"))
+        if self.plan is not None and len(self.drivers) == 1:
+            return SqlclResult(0, self.plan, Path(run_dir))
+        self.undo_at_apply = [p.read_text(encoding="utf-8") for p in Path(run_dir).parents[1].glob("*-restore.sql")]
         if self.error is not None:
             raise self.error
         return SqlclResult(0, self.output, Path(run_dir))
@@ -198,13 +216,15 @@ class StagingNeutralizeTests(unittest.TestCase):
     # ---- apply, confirmation and the undo file -------------------------------------------
 
     def test_yes_skips_the_prompt_and_apply_writes_the_undo_file(self) -> None:
-        fake = FakeSqlcl(APPLY_OUTPUT)
+        fake = FakeSqlcl(APPLY_OUTPUT, plan=PLAN_OUTPUT)
         with patch("builtins.input", side_effect=AssertionError("prompt must be skipped")):
             code, out, err, fake = self.run_main(["--apply", "--confirm-target", CONFIRM, "--yes"], sqlcl=fake)
         self.assertEqual(0, code, out + err)
         self.assertIn("Confirmed by --yes and --confirm-target EB71POD", out)
-        self.assertEqual(1, len(fake.drivers))
-        self.assertIn("DBMS_SCHEDULER.DISABLE", fake.drivers[0])
+        self.assertEqual(2, len(fake.drivers))
+        self.assertNotIn("DISABLE(", fake.drivers[0])
+        self.assertIn("c_confirmed CONSTANT VARCHAR2(128) := 'EB71POD'", fake.drivers[0])
+        self.assertIn("DBMS_SCHEDULER.DISABLE", fake.drivers[1])
         files = self.undo_files()
         self.assertEqual(1, len(files))
         path = files[0]
@@ -212,7 +232,7 @@ class StagingNeutralizeTests(unittest.TestCase):
         self.assertIn(f"Undo file: {path}", out)
         self.assertTrue(path.name.startswith("EB71POD-") and path.name.endswith("-restore.sql"))
         text = path.read_text(encoding="utf-8")
-        self.assertIn("BEGIN DBMS_SCHEDULER.ENABLE(name => 'RUNERP.PAY_SADAD'); END;", text)
+        self.assertIn("BEGIN DBMS_SCHEDULER.ENABLE(name => '\"RUNERP\".\"PAY_SADAD\"'); END;", text)
         self.assertIn("Muqeem''s WS", text)
         self.assertIn("APPEND_HOST_ACE(host => 'smtp.example.com', lower_port => 25, upper_port => 25", text)
         self.assertIn("lower_port => NULL, upper_port => 443", text)
@@ -243,7 +263,7 @@ class StagingNeutralizeTests(unittest.TestCase):
             "NEUTRALIZE|UNDO|JOB|RUNERP|PAY_SADAD",
             "NEUTRALIZE|SUMMARY|1|1",
         ])
-        code, out, err, _ = self.run_main(["--apply", "--confirm-target", CONFIRM, "-y"], sqlcl=FakeSqlcl(output))
+        code, out, err, _ = self.run_main(["--apply", "--confirm-target", CONFIRM, "-y"], sqlcl=FakeSqlcl(output, plan=PLAN_OUTPUT))
         self.assertEqual(1, code, out + err)
         self.assertIn("ORA-01031", err)
         self.assertIn("Changed 1 object(s), 1 failure(s)", out)
@@ -255,12 +275,82 @@ class StagingNeutralizeTests(unittest.TestCase):
         self.assertEqual(2, code, out + err)
         self.assertEqual([], self.undo_files())
         self.assertNotIn("Undo file", out)
+        self.assertIn("nothing was changed", err)
 
     def test_apply_writes_the_undo_file_even_when_sqlcl_stops_after_some_changes(self) -> None:
         partial = SqlclError("SQLcl exited with status 1", self.repo, APPLY_OUTPUT.replace("NEUTRALIZE|SUMMARY|4|0", ""))
-        code, out, err, _ = self.run_main(["--apply", "--confirm-target", CONFIRM, "-y"], sqlcl=FakeSqlcl(error=partial))
+        code, out, err, _ = self.run_main(["--apply", "--confirm-target", CONFIRM, "-y"], sqlcl=FakeSqlcl(error=partial, plan=PLAN_OUTPUT))
         self.assertEqual(2, code, out + err)
         self.assertEqual(1, len(self.undo_files()))
+
+    def _apply(self, fake: "FakeSqlcl") -> tuple[int, str, str]:
+        code, out, err, _ = self.run_main(["--apply", "--confirm-target", CONFIRM, "-y"], sqlcl=fake)
+        return code, out, err
+
+    def test_the_undo_file_is_complete_before_the_first_change(self) -> None:
+        fake = FakeSqlcl(APPLY_OUTPUT, plan=PLAN_OUTPUT)
+        self._apply(fake)
+        self.assertEqual(1, len(fake.undo_at_apply))
+        for expected in ('"RUNERP"."PAY_SADAD"', '"RUNERP"."Nightly Mail"', "CUST_MAIL", "smtp.example.com", "api.example.com"):
+            self.assertIn(expected, fake.undo_at_apply[0])
+        self.assertNotIn("77", fake.undo_at_apply[0].split("generated (UTC)")[1].split("\n", 1)[1])
+
+    def test_a_session_that_dies_without_output_keeps_the_undo_file_and_says_unknown(self) -> None:
+        # The disabled jobs are already committed, and DBMS_OUTPUT of a killed block never arrives.
+        for died in (FakeSqlcl(error=SqlclError("SQLcl exited with status 137", self.repo, ""), plan=PLAN_OUTPUT),
+                     FakeSqlcl("", plan=PLAN_OUTPUT)):
+            with self.subTest(error=died.error):
+                for old in self.undo_files():
+                    old.unlink()
+                code, out, err = self._apply(died)
+                self.assertEqual(2, code, out + err)
+                self.assertNotIn("No change", out)
+                self.assertIn("unknown", err)
+                self.assertIn("--check", err)
+                files = self.undo_files()
+                self.assertEqual(1, len(files))
+                self.assertIn(f"Undo file: {files[0]}", out)
+                self.assertEqual(5, module.validate_restore_file(files[0], CONFIRM))
+
+    def test_a_partial_result_keeps_the_objects_whose_state_is_unknown(self) -> None:
+        output = APPLY_OUTPUT.split("NEUTRALIZE|UNDO|AUTOMATION")[0]
+        code, out, err = self._apply(FakeSqlcl(error=SqlclError("SQLcl exited with status 1", self.repo, output), plan=PLAN_OUTPUT))
+        self.assertEqual(2, code, out + err)
+        self.assertEqual(5, module.validate_restore_file(self.undo_files()[0], CONFIRM))
+
+    def test_a_finished_apply_keeps_only_what_it_changed_in_the_undo_file(self) -> None:
+        self.assertEqual(0, self._apply(FakeSqlcl(APPLY_OUTPUT, plan=PLAN_OUTPUT))[0])
+        self.assertNotIn("Nightly Mail", self.undo_files()[0].read_text(encoding="utf-8"))
+
+    def test_an_incomplete_inventory_stops_apply_before_any_change(self) -> None:
+        for plan in ("NEUTRALIZE|IDENT|EB71POD|X|Y\n", PLAN_OUTPUT.replace("|SCHEDULED", "|A|B")):
+            with self.subTest(plan=plan[:40]):
+                fake = FakeSqlcl(APPLY_OUTPUT, plan=plan)
+                code, out, err = self._apply(fake)
+                self.assertEqual(2, code, out + err)
+                self.assertIn("nothing was changed", err)
+                self.assertEqual(1, len(fake.drivers))
+                self.assertEqual([], self.undo_files())
+
+    def test_nothing_active_needs_no_change_and_no_undo_file(self) -> None:
+        fake = FakeSqlcl("NEUTRALIZE|IDENT|EB71POD|X|Y\nNEUTRALIZE|APEX|APEX_240200\nNEUTRALIZE|SUMMARY|0|0\n", plan=EMPTY_INVENTORY)
+        code, out, err = self._apply(fake)
+        self.assertEqual(0, code, out + err)
+        self.assertIn("No change was needed", out)
+        self.assertEqual([], self.undo_files())
+
+    def test_job_names_are_quoted_so_mixed_case_jobs_are_found(self) -> None:
+        script = module.apply_script(("RUNERP",), CONFIRM)
+        self.assertIn("""DBMS_SCHEDULER.DISABLE(name => '"' || j.owner || '"."' || j.job_name || '"', force => TRUE)""", script)
+        text = module.render_restore_file(CONFIRM, "20261121T100000Z", [("JOB", ("RUNERP", "Nightly Mail"))])
+        self.assertIn("""BEGIN DBMS_SCHEDULER.ENABLE(name => '"RUNERP"."Nightly Mail"'); END;""", text)
+
+    def test_an_undo_file_written_before_job_names_were_quoted_still_restores(self) -> None:
+        path = self.make_undo_file()
+        path.write_text(path.read_text(encoding="utf-8").replace('"RUNERP"."PAY_SADAD"', "RUNERP.PAY_SADAD"),
+                        encoding="utf-8", newline="\n")
+        self.assertIn("'RUNERP.PAY_SADAD'", path.read_text(encoding="utf-8"))
+        self.assertEqual(2, module.validate_restore_file(path, CONFIRM))
 
     # ---- check and capture ----------------------------------------------------------------
 

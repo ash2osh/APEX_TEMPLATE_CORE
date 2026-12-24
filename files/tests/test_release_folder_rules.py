@@ -185,13 +185,64 @@ class NeedsTests(_RulesCase):
                 self._set("rel-a", needs=[])
                 code, out, err = self._run_cli(["check", "rel-a", "--env", "staging"])
                 self.assertEqual(code, 0, out + err)
-                self.assertIn('WARNING: 01-ddl/001.sql drops a table or package, but release.json has no "needs"', out)
+                self.assertIn('WARNING: 01-ddl/001.sql drops an object, but release.json has no "needs"', out)
         self._set("rel-a", needs=[OBJECT_NEED])
         self._env_state("staging", needsPresent=ALL_PRESENT)
-        self.assertNotIn("drops a table", self._run_cli(["check", "rel-a", "--env", "staging"])[1])
+        self.assertNotIn("drops an object", self._run_cli(["check", "rel-a", "--env", "staging"])[1])
         self._ddl("rel-a", {"001.sql": "-- DROP TABLE old_t\nALTER TABLE t1 ADD (a NUMBER);\n"})
         self._set("rel-a", needs=[])
-        self.assertNotIn("drops a table", self._run_cli(["check", "rel-a", "--env", "staging"])[1])
+        self.assertNotIn("drops an object", self._run_cli(["check", "rel-a", "--env", "staging"])[1])
+
+    def test_dropping_any_object_type_without_needs_warns(self) -> None:
+        self._bundle("rel-a", [so.PKG_A])
+        for object_type in ("VIEW", "MATERIALIZED VIEW", "SEQUENCE", "PROCEDURE", "FUNCTION", "TRIGGER", "TYPE", "SYNONYM",
+                            "PUBLIC SYNONYM", "INDEX", "PACKAGE BODY"):
+            with self.subTest(object_type=object_type):
+                self._ddl("rel-a", {"001.sql": f"DROP {object_type} old_x;\n"})
+                code, out, err = self._run_cli(["check", "rel-a", "--env", "staging"])
+                self.assertEqual(code, 0, out + err)
+                self.assertIn('WARNING: 01-ddl/001.sql drops an object, but release.json has no "needs"', out)
+        for statement in ("ALTER TABLE t1 DROP COLUMN old_c;\n", "ALTER TABLE t1 DROP CONSTRAINT old_ck;\n"):
+            with self.subTest(statement=statement):
+                self._ddl("rel-a", {"001.sql": statement})
+                self.assertNotIn("drops an object", self._run_cli(["check", "rel-a", "--env", "staging"])[1])
+
+    def test_a_need_the_bundle_drops_itself_is_refused_before_any_session(self) -> None:
+        def need(object_type: str, name: str) -> dict[str, Any]:
+            return {"type": "object", "schema": "APP_CODE", "objectType": object_type, "name": name}
+
+        cases = (
+            ("DROP TABLE orders;\n", OBJECT_NEED),
+            ("DROP TABLE IF EXISTS app_code.orders PURGE;\n", OBJECT_NEED),
+            ("BEGIN EXECUTE IMMEDIATE 'DROP TABLE orders'; END;\n/\n", OBJECT_NEED),
+            ("DROP TABLE orders;\n", COLUMN_NEED),
+            ("ALTER TABLE orders DROP COLUMN payment_method;\n", COLUMN_NEED),
+            ("ALTER TABLE orders DROP (note, payment_method);\n", COLUMN_NEED),
+            ("ALTER TABLE orders RENAME COLUMN payment_method TO pay_method;\n", COLUMN_NEED),
+            ("DROP PACKAGE pay_pkg;\n", ROUTINE_NEED),
+            ("DROP PACKAGE pay_pkg;\n", need("PACKAGE BODY", "PAY_PKG")),
+            ("DROP VIEW v_orders;\n", need("VIEW", "V_ORDERS")),
+        )
+        self._bundle("rel-a", [so.PKG_A])
+        for statement, entry in cases:
+            with self.subTest(statement=statement, need=entry):
+                self._ddl("rel-a", {"001-drop.sql": statement})
+                self._set("rel-a", needs=[entry])
+                code, out, _ = self._run_cli(["check", "rel-a", "--env", "staging"])
+                self.assertEqual(code, 1, out)
+                self.assertIn("this bundle drops itself (01-ddl/001-drop.sql)", out)
+        self.assertEqual(self._drivers(), [])
+
+    def test_a_need_that_the_bundle_does_not_drop_is_allowed_next_to_a_drop(self) -> None:
+        self._needing(COLUMN_NEED, OBJECT_NEED, ROUTINE_NEED)
+        self._ddl("rel-a", {"001-drop.sql": (
+            "DROP TABLE orders_old;\nDROP PACKAGE BODY pay_pkg;\nDROP TABLE other.orders;\n"
+            "ALTER TABLE orders DROP COLUMN note;\nALTER TABLE orders DROP CONSTRAINT payment_method;\n"
+        )})
+        self._set("rel-a", schemas=["APP_CODE"])
+        self._env_state("staging", needsPresent=ALL_PRESENT)
+        out = self._run_cli(["check", "rel-a", "--env", "staging"])[1]
+        self.assertNotIn("this bundle drops itself", out)
 
     def test_invalid_needs_are_refused(self) -> None:
         self._bundle("rel-a", [so.PKG_A])
@@ -278,15 +329,15 @@ class NeedsTests(_RulesCase):
         ):
             with self.subTest(text=text):
                 self._ddl("rel-a", {"001.sql": text})
-                self.assertIn("001.sql drops a table or package", self._run_cli(["check", "rel-a", "--env", "staging"])[1])
+                self.assertIn("001.sql drops an object", self._run_cli(["check", "rel-a", "--env", "staging"])[1])
 
     def test_drop_after_the_unit_in_a_code_file_warns_and_one_inside_the_unit_does_not(self) -> None:
         self._bundle("rel-a", [("a.sql", "PKG_A", so.PKG_A[2] + "DROP PACKAGE old_pkg;\n")])
-        self.assertIn("02-code/a.sql drops a table or package", self._run_cli(["check", "rel-a", "--env", "staging"])[1])
+        self.assertIn("02-code/a.sql drops an object", self._run_cli(["check", "rel-a", "--env", "staging"])[1])
         inside = so.PKG_A[2].replace("BEGIN RETURN 1;", "BEGIN EXECUTE IMMEDIATE 'DROP TABLE tmp_t'; RETURN 1;")
         self.assertIn("DROP TABLE", inside)
         self._bundle("rel-a", [("a.sql", "PKG_A", inside)])
-        self.assertNotIn("drops a table", self._run_cli(["check", "rel-a", "--env", "staging"])[1])
+        self.assertNotIn("drops an object", self._run_cli(["check", "rel-a", "--env", "staging"])[1])
 
     def _two_logins(self, other: dict[str, Any]) -> dict[str, str]:
         """A staging profile that also lists OTHER_APP, reached through its own login."""
@@ -467,6 +518,113 @@ class EnvironmentTests(_RulesCase):
         code, out, _ = self._run_cli(["check", "rel-d", "--env", "staging"])
         self.assertEqual(code, 1)
         self.assertIn("rel-a may not run on staging (environments: dev)", out)
+
+
+class SplitEnvironmentTests(_RulesCase):
+    """One object with a DEV-only variant and a staging/production variant, each in its own bundle."""
+
+    def _split(self) -> None:
+        self._bundle("rel-dev", [so.PKG_B])
+        self._set("rel-dev", features=["Mail test double"], environments=["dev"])
+        self._bundle("rel-live", [so.PKG_B2])
+        self._set("rel-live", features=["Mail"], environments=["staging", "prod"])
+
+    def test_bundles_that_share_no_environment_may_hold_different_copies(self) -> None:
+        self._split()
+        for slug, env in (("rel-dev", "dev"), ("rel-live", "staging")):
+            with self.subTest(slug=slug):
+                code, out, err = self._run_cli(["check", slug, "--env", env])
+                self.assertEqual(code, 0, out + err)
+        self.assertEqual(self._run_dev("rel-dev")[0], 0)
+        self.assertEqual(self._run_staging("rel-live")[0], 0)
+
+    def test_a_deployed_copy_of_another_environment_does_not_block_the_dev_variant(self) -> None:
+        self._split()
+        self._set("rel-live", status="deployed", deployedAt="2026-12-01T10:00:00Z")
+        code, out, err = self._run_cli(["check", "rel-dev", "--env", "dev"])
+        self.assertEqual(code, 0, out + err)
+
+    def test_a_shared_environment_still_refuses_different_copies(self) -> None:
+        self._split()
+        self._set("rel-dev", environments=["dev", "staging"])
+        for slug in ("rel-dev", "rel-live"):
+            with self.subTest(slug=slug):
+                code, out, _ = self._run_cli(["check", slug, "--env", "staging"])
+                self.assertEqual(code, 1, out)
+                self.assertIn("with different content", out)
+        self._set("rel-live", status="deployed", deployedAt="2026-12-01T10:00:00Z")
+        code, out, _ = self._run_cli(["check", "rel-dev", "--env", "staging"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("differs from the latest deployed copy", out)
+
+    def test_collect_is_silent_about_a_bundle_that_shares_no_environment(self) -> None:
+        self._split()
+        source = {"PACKAGE BODY:PKG_B": {"source": tr.DEV_PKG_SOURCE.replace("ORDERS_PKG", "PKG_B")}}
+        self._env_state("dev", objects=source)
+        argv = ["collect", "rel-dev", "--from", "dev", "--schema", "APP_CODE", "--object", "PACKAGE_BODY:PKG_B",
+                "--mode", "replace", "--file", "b.sql"]
+        code, out, err = self._run_cli(argv)
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("rel-live", err)
+        self._set("rel-live", status="deployed", deployedAt="2026-12-01T10:00:00Z")
+        self.assertNotIn("rel-live", self._run_cli(argv)[2])
+        self._set("rel-live", environments=["dev", "staging", "prod"])
+        self.assertIn("was last deployed by rel-live", self._run_cli(argv)[2])
+
+
+class BrokenFolderTests(_RulesCase):
+    """`release list` is the first command of every session: one bad release.json must not hide the other folders."""
+
+    CASES = (
+        ('{"slug": "rel-bad", }', "not valid JSON"),
+        ("[1, 2]", "must be a JSON object"),
+        ("\ufeff{}", "BOM"),
+    )
+
+    def test_list_shows_the_other_folders_and_names_the_broken_one(self) -> None:
+        self._bundle("rel-good", [so.PKG_A])
+        self._set("rel-good", features=["Payments"])
+        self._bundle("rel-bad", [so.PKG_B])
+        for text, reason in self.CASES:
+            with self.subTest(reason=reason):
+                (self.root / "releases" / "rel-bad" / "release.json").write_text(text, encoding="utf-8", newline="\n")
+                code, out, err = self._run_cli(["list"])
+                self.assertEqual(code, 0, out + err)
+                self.assertIn("1- rel-good", out)
+                self.assertNotIn("2- ", out)
+                self.assertIn("Unreadable, correct release.json first:", out)
+                self.assertIn("- rel-bad: ", out)
+                self.assertIn(reason, out)
+                rows = {row["slug"]: row for row in self._json(["list"])["draft"]}
+                self.assertEqual(rows["rel-bad"]["effectiveStatus"], "unknown")
+                self.assertIn(reason, rows["rel-bad"]["unreadable"])
+                self.assertIsNone(rows["rel-good"]["unreadable"])
+
+    def test_list_survives_wrong_types_in_a_field(self) -> None:
+        self._bundle("rel-good", [so.PKG_A])
+        self._bundle("rel-odd", [so.PKG_B])
+        for fields in ({"schemas": [1, None]}, {"schemas": "APP_CODE"}, {"schemas": 5}, {"ddl": 3}, {"code": "x"},
+                       {"apps": True}, {"status": ["draft"]}, {"slug": 7},
+                       {"code": [{**self._manifest("rel-odd")["code"][0], "mode": ["replace"]}]}):
+            with self.subTest(fields=fields):
+                before = self._manifest("rel-odd")
+                self._save_manifest("rel-odd", {**before, **fields})
+                for argv in (["list"], ["list", "--format", "json"]):
+                    code, out, err = self._run_cli(argv)
+                    self.assertEqual(code, 0, out + err)
+                    self.assertIn("rel-good", out)
+                    self.assertIn("rel-odd", out)
+                self._save_manifest("rel-odd", before)
+
+    def test_new_without_a_choice_also_survives_a_broken_folder(self) -> None:
+        self._bundle("rel-good", [so.PKG_A])
+        self._bundle("rel-bad", [so.PKG_B])
+        (self.root / "releases" / "rel-bad" / "release.json").write_text("{", encoding="utf-8", newline="\n")
+        code, out, err = self._run_cli(["new", "rel-x"])
+        self.assertEqual(code, 1)
+        self.assertIn("1- rel-good", out)
+        self.assertIn("rel-bad", out)
+        self.assertIn("ask the developer which folder to use", err)
 
 
 class FeatureTests(_RulesCase):

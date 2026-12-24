@@ -18,8 +18,9 @@ downstream projects and template imports see no change.
 - Seeded on 2026-11-16 from 26.1 `origin/main` (`98af369`) and 26.2 `origin/main` (`d07e7d2`), after both
   templates merged that day's review fixes.
 - Selection: paths under `scripts/`, `tools/` and `tests/` whose blob and executable bit are identical in both templates.
-  That is 202 files, plus `scripts/sync_core.py` (core-owned, copied from the core root) = 203 entries.
-- Not in the core, so they stay per template:
+  At the seed that was 202 files plus `scripts/sync_core.py` (core-owned, copied from the core root). Files were added
+  and retired since; `core-manifest.json` lists today's set.
+- Not in the core at the seed, so they stayed per template:
   - 104 differing files (Phase 2).
   - 110 one-sided files (2 only in 26.1, 108 only in 26.2).
 
@@ -62,11 +63,11 @@ the core is reported as stale and left in place.
 
 Exit codes for every command: 0 ok; 1 drift found, or refused before any write; 2 usage or internal error.
 
-## How CI uses `check` (planned, not yet in the templates)
+## How CI uses `check`
 
 - `sync` writes `.core-stamp.json` into the template: the core commit id, plus `path`, `sha256` and
   `executable` for each file.
-- Template CI will run `python3 scripts/sync_core.py check .` on each pull request. It is offline, needs no core
+- Template CI runs `python3 scripts/sync_core.py check .` on each pull request. It is offline, needs no core
   checkout, and exits 1 listing each file whose bytes differ from the stamp or that is missing.
 - `check . --core <core checkout>` also compares the stamp with `core-manifest.json` at the stamped commit. Use it only
   in a job that checks out the core.
@@ -91,8 +92,7 @@ Exit codes for every command: 0 ok; 1 drift found, or refused before any write; 
     - F Graphify project venv (5): 26.2 uses `.venv-graphify`.
     - G behaviour decisions (16): the two sides enforce different rules (for example the lock narrowing in `migration_revision.py`).
     - H test set merges with its script later (1): `tests/test_migration_archive.py`.
-- Integration: after the current template fix branches merge, add `.core-stamp.json` through `sync` and the `check` CI
-  step to each template. The template copy of `sync_core.py` arrives with the first sync.
+- Integration is done: both templates hold `.core-stamp.json` and run the `check` step in CI.
 
 ## Known limits
 

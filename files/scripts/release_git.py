@@ -14,6 +14,7 @@ from typing import Any
 
 from .release_base import BundleStep, ReleaseError, _GIT_ENV_DROP, _is_reparse_or_symlink, _parse_json_object_bytes
 from .release_manifest import _load_and_validate_manifest
+from .release_state import LOCAL_APP_FILES
 
 
 def _git_run(repo_root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
@@ -143,7 +144,9 @@ def _git_ignored_bundle_paths(repo_root: Path, slug: str, rel_paths: Sequence[st
     return _git_ignored_dir_paths(repo_root, f"releases/{slug}", rel_paths)
 
 
-def _git_check_clean_dir(repo_root: Path, rel_dir: str, label: str) -> None:
+def _git_check_clean_dir(repo_root: Path, rel_dir: str, label: str, *, local_files: Sequence[str] = ()) -> None:
+    """Refuse modified, untracked and Git-ignored files under rel_dir; local_files (relative) may be there, ignored."""
+    allowed = {f"{rel_dir}/{name}" for name in local_files}
     status_proc = _git_run(
         repo_root,
         "status",
@@ -156,13 +159,16 @@ def _git_check_clean_dir(repo_root: Path, rel_dir: str, label: str) -> None:
     if status_proc.returncode != 0:
         detail = status_proc.stderr.decode("utf-8", "replace").strip() or f"exit {status_proc.returncode}"
         raise ReleaseError(f"git status failed for {rel_dir}: {detail}")
-    status_out = status_proc.stdout.decode("utf-8", "replace")
+    status_out = "\n".join(
+        line for line in status_proc.stdout.decode("utf-8", "replace").splitlines()
+        if not (line.startswith("!! ") and line[3:].strip().strip('"') in allowed)
+    )
     if status_out.strip():
         raise ReleaseError(
             f"--env prod requires a clean Git working tree for {label} "
             f"(no modified, untracked, or Git-ignored files); commit or remove changes first:\n{status_out.rstrip()}"
         )
-    ignored = _git_ignored_dir_paths(repo_root, rel_dir)
+    ignored = [path for path in _git_ignored_dir_paths(repo_root, rel_dir) if path.strip('"') not in allowed]
     if ignored:
         raise ReleaseError(f"--env prod refuses Git-ignored paths in {label}: {', '.join(ignored)}")
 
@@ -319,7 +325,7 @@ def _resolve_and_materialize_prod_apps(
 
         app_rel = next(iter(commit_roots))
         try:
-            _git_check_clean_dir(repo_root, app_rel, app_rel)
+            _git_check_clean_dir(repo_root, app_rel, app_rel, local_files=LOCAL_APP_FILES)
         except ReleaseError as exc:
             failures.append(str(exc))
             continue

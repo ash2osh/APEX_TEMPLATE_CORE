@@ -95,7 +95,7 @@ def _load_and_validate_manifest(
         raise ReleaseError(f"release.json slug {slug!r} does not match directory {expected_slug!r}")
     status = manifest.get("status")
     # ASHARIF 2026-11-25: 'staged' is set by a successful staging run (see release_state.py).
-    if status not in {"draft", "staged", "deployed"}:
+    if not isinstance(status, str) or status not in {"draft", "staged", "deployed"}:
         raise ReleaseError(f"release.json status must be 'draft', 'staged' or 'deployed', got {status!r}")
 
     declared_schemas: list[str] = []
@@ -179,7 +179,7 @@ def _load_and_validate_manifest(
                     )
                 if not isinstance(raw_name, str) or ORACLE_IDENTIFIER.fullmatch(raw_name) is None:
                     raise ReleaseError(f"release.json 'code[{idx}].objectName' is invalid: {raw_name!r}")
-                if mode not in CODE_MODES:
+                if not isinstance(mode, str) or mode not in CODE_MODES:
                     raise ReleaseError(f"release.json 'code[{idx}].mode' must be new, replace, or patch")
                 base_sha = entry.get("baseSha256")
                 if mode == "patch":

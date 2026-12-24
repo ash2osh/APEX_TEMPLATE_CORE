@@ -21,6 +21,10 @@ STATE_SCHEMA_VERSION = 1
 STATE_DIR = "state"
 STATE_ENVIRONMENTS = ("dev", "staging", "prod")
 
+# ASHARIF 2026-12-24: `team.sh export` writes these two into the app folder and the template's .gitignore leaves them
+# out of Git. They describe this checkout, not the app: production deploys the commit, which never holds them.
+LOCAL_APP_FILES = ("apex-team-export.json", "deployments/default.json")
+
 
 class StateError(Exception):
     """A state file that cannot be trusted (corrupt, wrong bundle or environment)."""
@@ -58,7 +62,10 @@ def app_dir_conflict(repo_root: Path, app_id: int) -> str | None:
 
 
 def app_source_sha256(repo_root: Path, app_id: int, app_dir: Path | None = None) -> str:
-    """Fingerprint of an app's source tree: sorted relative paths and bytes. No source → sha256 of nothing."""
+    """Fingerprint of an app's source tree: sorted relative paths and bytes. No source → sha256 of nothing.
+
+    LOCAL_APP_FILES are left out, so an app folder and the commit that production deploys give the same value.
+    """
     digest = hashlib.sha256()
     dirs = [app_dir] if app_dir is not None else _app_dirs(repo_root, app_id)
     for base in dirs:
@@ -67,6 +74,8 @@ def app_source_sha256(repo_root: Path, app_id: int, app_dir: Path | None = None)
             key=lambda p: p.relative_to(base).as_posix(),
         )
         for path in files:
+            if path.relative_to(base).as_posix() in LOCAL_APP_FILES:
+                continue
             rel = path.relative_to(base).as_posix().encode("utf-8")
             data = path.read_bytes()
             digest.update(len(rel).to_bytes(8, "big") + rel)

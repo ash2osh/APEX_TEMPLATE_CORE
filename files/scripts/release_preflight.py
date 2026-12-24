@@ -18,7 +18,7 @@ from typing import Any
 
 from .db_targets import Target
 from .release_state import (
-    PARTIAL_STALE_DAYS, StateError, database_conflicts, effective_status, legacy_identity_schemas,
+    LOCAL_APP_FILES, PARTIAL_STALE_DAYS, StateError, database_conflicts, effective_status, legacy_identity_schemas,
     partial_invalid_baseline,
     record_age_days, recorded_execution_plan, resumable_steps, select_steps, state_identities,
 )
@@ -34,8 +34,8 @@ from .release_manifest import (
 )
 from .release_session import _fetch_schema_objects, _source_text_for_hash
 from .release_git import (
-    _git_ignored_bundle_paths, _git_ignored_dir_paths, _is_git_repo, _load_pinned_prod_bundle,
-    _resolve_and_materialize_prod_apps,
+    _git_check_clean_dir, _git_ignored_bundle_paths, _git_ignored_dir_paths, _is_git_repo, _load_pinned_prod_bundle,
+    _resolve_and_materialize_prod_apps, _verify_prod_git_clean,
 )
 from .release_needs import _drop_warning, _self_installed_needs, _test_needs
 from .release_gate import (
@@ -119,6 +119,12 @@ def _preflight_bundle(
         ignored = _git_ignored_bundle_paths(repo_root, slug, rel_paths)
         if ignored:
             failures.append(f"--env prod refuses Git-ignored paths in releases/{slug}: {', '.join(ignored)}")
+        else:
+            # ASHARIF 2026-12-24: check runs before the commit too, so what only the run refuses is a warning here.
+            try:
+                _verify_prod_git_clean(repo_root, slug)
+            except ReleaseError as exc:
+                gate.warnings.append(f"release run would refuse now: {exc}")
 
     if apps and env == "prod" and pinned_commit is not None:
         materialized_app_dirs, mat_failures = _resolve_and_materialize_prod_apps(
@@ -405,11 +411,17 @@ def _preflight_bundle(
                             if env == "prod" and _is_git_repo(repo_root):
                                 for m in matches:
                                     app_rel = m.parent.parent.relative_to(repo_root).as_posix()
-                                    ignored_app = _git_ignored_dir_paths(repo_root, app_rel)
+                                    local = {f"{app_rel}/{name}" for name in LOCAL_APP_FILES}
+                                    ignored_app = [p for p in _git_ignored_dir_paths(repo_root, app_rel) if p not in local]
                                     if ignored_app:
                                         failures.append(
                                             f"--env prod refuses Git-ignored paths in {app_rel}: {', '.join(ignored_app)}"
                                         )
+                                        continue
+                                    try:
+                                        _git_check_clean_dir(repo_root, app_rel, app_rel, local_files=LOCAL_APP_FILES)
+                                    except ReleaseError as exc:
+                                        gate.warnings.append(f"release run would refuse now: {exc}")
                     if not matches:
                         failures.append(
                             f"APEX app {app_id} deployment descriptor not found under "

@@ -147,7 +147,7 @@ from .release_run import (
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="scripts/team.sh release",
-        description="Lean 6-step release bundle workflow (list, new, collect, check, run, status, adopt).",
+        description="Lean 6-step release bundle workflow (list, new, collect, check, run, status, adopt, order).",
     )
     parser.add_argument("--repo-root", type=Path, help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="subcommand", required=True, metavar="SUBCOMMAND")

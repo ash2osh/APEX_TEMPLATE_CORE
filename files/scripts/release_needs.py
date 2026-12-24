@@ -13,7 +13,7 @@ from typing import Any
 from .db_targets import Target, TargetResolutionError, resolve_target
 from .read_only_query import function_hits_query
 from .release_base import (
-    BundleStep, ReleaseError, _DDL_IDENT_PART, _DDL_QUALIFIED_IDENT, _SQL_COMMENT_OR_STRING_RE, _clean_ddl_ident,
+    BundleStep, ReleaseError, _DDL_DROP_RE, _DDL_IDENT_PART, _DDL_QUALIFIED_IDENT, _SQL_COMMENT_OR_STRING_RE, _clean_ddl_ident,
     _extract_ddl_created_objects, _split_ddl_schema_obj, _sql_literal,
 )
 from .release_fields import Need
@@ -24,7 +24,16 @@ from .release_session import (
 )
 from .sqlcl_session import driver_epilogue
 
-_DROP_RE = re.compile(r"(?i)\bDROP\s+(?:TABLE|PACKAGE)\b")
+# Any object, also with a name built at run time. ALTER TABLE ... DROP CONSTRAINT x DROP INDEX names no object of its own.
+_DROP_RE = re.compile(
+    r"(?i)\bDROP\s+(?:TABLE|PACKAGE|VIEW|MATERIALIZED\s+VIEW|SEQUENCE|PROCEDURE|FUNCTION|TRIGGER|TYPE|(?:PUBLIC\s+)?SYNONYM"
+    r"|INDEX(?!\s*(?:[;']|\Z)))\b"
+)
+_ALTER_TABLE_RE = re.compile(rf"(?is)\bALTER\s+TABLE\s+{_DDL_QUALIFIED_IDENT}([^;]*)")
+_REMOVED_COLUMN_RE = re.compile(
+    rf"(?is)\b(?:DROP|SET\s+UNUSED)\s*(?:\s+COLUMN\s+({_DDL_IDENT_PART})|\(([^)]*)\))|\bRENAME\s+COLUMN\s+({_DDL_IDENT_PART})\s+TO\b"
+)
+_RENAMED_TABLE_RE = re.compile(rf"(?is)\A\s*RENAME\s+TO\s+{_DDL_IDENT_PART}")
 _ADD_COLUMN_RE = re.compile(rf"(?is)\bALTER\s+TABLE\s+{_DDL_QUALIFIED_IDENT}\s+ADD\b\s*([^;]*)")
 _RENAME_COLUMN_RE = re.compile(
     rf"(?is)\bALTER\s+TABLE\s+{_DDL_QUALIFIED_IDENT}\s+RENAME\s+COLUMN\s+{_DDL_IDENT_PART}\s+TO\s+({_DDL_IDENT_PART})"
@@ -107,13 +116,42 @@ def _bundle_installs(
     return objects, columns
 
 
+def _bundle_drops(
+    steps: Sequence[BundleStep], step_texts: Mapping[str, str] | None
+) -> tuple[dict[tuple[str, str, str], str], dict[tuple[str, str, str], str]]:
+    """Objects (schema, type, name) and columns (schema, table, column) this bundle removes or renames, with the file."""
+    objects: dict[tuple[str, str, str], str] = {}
+    columns: dict[tuple[str, str, str], str] = {}
+    for step in steps:
+        if step.section == "verify":
+            continue
+        cleaned = _statement_text(_step_text(step, step_texts), dynamic=step.section != "code")
+        for match in _DDL_DROP_RE.finditer(cleaned):
+            name = _split_ddl_schema_obj(match.group(2), match.group(3), step.schema)
+            if name is not None:
+                objects.setdefault((name[0], " ".join(match.group(1).upper().split()), name[1]), step.rel_file)
+        for match in _ALTER_TABLE_RE.finditer(cleaned):
+            table = _split_ddl_schema_obj(match.group(1), match.group(2), step.schema)
+            if table is None:
+                continue
+            if _RENAMED_TABLE_RE.match(match.group(3)):
+                objects.setdefault((table[0], "TABLE", table[1]), step.rel_file)
+            for removed in _REMOVED_COLUMN_RE.finditer(match.group(3)):
+                for raw in (removed.group(1) or removed.group(2) or removed.group(3) or "").split(","):
+                    column = _clean_ddl_ident(raw)
+                    if column is not None:
+                        columns.setdefault((*table, column), step.rel_file)
+    return objects, columns
+
+
 def _self_installed_needs(
     needs: Sequence[Need], steps: Sequence[BundleStep], step_texts: Mapping[str, str] | None
 ) -> list[str]:
-    """One refusal for each need that names something the bundle's own steps install."""
+    """One refusal for each need that names something the bundle's own steps install or drop."""
     if not needs:
         return []
     objects, columns = _bundle_installs(steps, step_texts)
+    dropped, dropped_columns = _bundle_drops(steps, step_texts)
     failures: list[str] = []
     for index, need in enumerate(needs):
         candidates: list[str | None] = []
@@ -129,6 +167,23 @@ def _self_installed_needs(
             failures.append(
                 f"needs[{index}] lists {need.label}, which this bundle installs itself ({file}); needs is only for what "
                 "must exist before the run, so remove the entry"
+            )
+            continue
+        # ASHARIF 2026-12-24: present on the first run, gone on every later one, so a rerun could never pass.
+        removed: list[str | None] = []
+        if need.kind == "object":
+            whole = need.names[0].removesuffix(" BODY")  # DROP PACKAGE and DROP TYPE remove the body too
+            removed = [dropped.get((need.schema, kind, need.names[1])) for kind in (need.names[0], whole)]
+        elif need.kind == "routine":
+            removed = [dropped.get((need.schema, "PACKAGE", need.names[0]))]
+        elif need.kind == "column":
+            removed = [dropped_columns.get((need.schema, *need.names))]
+            removed += [dropped.get((need.schema, relation, need.names[0])) for relation in _RELATION_TYPES]
+        file = next((item for item in removed if item is not None), None)
+        if file is not None:
+            failures.append(
+                f"needs[{index}] lists {need.label}, which this bundle drops itself ({file}); a rerun or --resume after the "
+                "drop could never pass, so remove the entry"
             )
     return failures
 
@@ -148,7 +203,7 @@ def _drop_warning(
         return []
     verb = "drops" if len(files) == 1 else "drop"
     return [
-        f'{", ".join(files)} {verb} a table or package, but release.json has no "needs": list what must already exist '
+        f'{", ".join(files)} {verb} an object, but release.json has no "needs": list what must already exist '
         "on the target, so the run refuses before it drops anything"
     ]
 

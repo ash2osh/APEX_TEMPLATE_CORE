@@ -5,9 +5,11 @@ A copy restored from production still runs production's scheduler jobs, APEX aut
 (mail, SMS, payments) and outbound network grants. This module reports those (--capture,
 --check), disables them (--apply) and runs the exact undo written by --apply (--restore).
 
-Every run uses one saved DBA SQLcl alias (STAGING_DBA_SQLCL_CONNECTION) in one session. The
-database refuses any change unless DB_UNIQUE_NAME equals --confirm-target, checked inside that
-session before the first change. The APEX engine schema is discovered from DBA_REGISTRY.
+Every run uses one saved DBA SQLcl alias (STAGING_DBA_SQLCL_CONNECTION). The database refuses any
+change unless DB_UNIQUE_NAME equals --confirm-target, checked inside the changing session before
+the first change. --apply first reads what is active in a read-only session of its own and writes
+the undo file from it, so the undo file is on disk before anything changes. The APEX engine schema
+is discovered from DBA_REGISTRY.
 """
 
 from __future__ import annotations
@@ -81,6 +83,12 @@ REMINDERS = (
     "Inbound access is not closed by this command: ORDS and the APEX apps answer on the copy's public endpoint. "
     "Block it outside the database (cloud access control list: operator addresses only).",
     "Run `" + PROGRAM + " --check` again after every APEX application import: an import can switch automations back on.",
+)
+
+
+_UNKNOWN_STATE = (
+    "The state of the copy is unknown: some objects may already be disabled. The undo file lists everything that was "
+    "active before the run. Run --check to see what is still active, then --apply again or --restore the undo file."
 )
 
 
@@ -222,11 +230,15 @@ def _ace_selection(principals: Sequence[str]) -> str:
     )
 
 
-def inventory_script(principals: Sequence[str]) -> str:
-    """Read-only: every enabled job, running job, ACTIVE automation and network grant in scope."""
+def inventory_script(principals: Sequence[str], confirmed: str | None = None) -> str:
+    """Read-only: every enabled job, running job, ACTIVE automation and network grant in scope.
+
+    --apply passes its confirmed target, so the inventory comes from the database that is about to change.
+    """
     return (
         _HEADER
         + "WHENEVER SQLERROR EXIT FAILURE ROLLBACK\n"
+        + (_guard_block(confirmed) if confirmed is not None else "")
         + "DECLARE\n"
         + _declarations()
         + "BEGIN\n"
@@ -300,7 +312,8 @@ def apply_script(principals: Sequence[str], confirmed: str) -> str:
             WHERE enabled = 'TRUE' AND ({_job_selection(principals)})
             ORDER BY owner, job_name) LOOP
     BEGIN
-      DBMS_SCHEDULER.DISABLE(name => j.owner || '.' || j.job_name, force => TRUE);
+      -- quoted, or a job created with a mixed-case name is not found (ORA-27476)
+      DBMS_SCHEDULER.DISABLE(name => '"' || j.owner || '"."' || j.job_name || '"', force => TRUE);
       v_changed := v_changed + 1;
       emit('UNDO|JOB|' || j.owner || '|' || j.job_name);
     EXCEPTION
@@ -371,7 +384,8 @@ def _undo_statements(undo: Sequence[tuple[str, tuple[str, ...]]]) -> list[str]:
     for kind, values in undo:
         if kind == "JOB":
             owner, job = values
-            lines.append(f"BEGIN DBMS_SCHEDULER.ENABLE(name => {_quote(owner + '.' + job)}); END;")
+            quoted_name = f'"{owner}"."{job}"'
+            lines.append(f"BEGIN DBMS_SCHEDULER.ENABLE(name => {_quote(quoted_name)}); END;")
             lines.append("/")
         elif kind == "AUTOMATION":
             application, static_id, workspace = values
@@ -393,6 +407,14 @@ def _undo_statements(undo: Sequence[tuple[str, tuple[str, ...]]]) -> list[str]:
                 "/",
             ]
     return lines
+
+
+def planned_undo(report: Report) -> list[tuple[str, tuple[str, ...]]]:
+    """The undo of everything an inventory lists: a job row ends with its state, an automation row with its status."""
+    undo = [("JOB", row[:2]) for row in report.rows_of("JOB")]
+    undo += [("AUTOMATION", row[:3]) for row in report.rows_of("AUTOMATION")]
+    undo += [("ACE", row) for row in report.rows_of("ACE")]
+    return undo
 
 
 def render_restore_file(confirmed: str, stamp: str, undo: Sequence[tuple[str, tuple[str, ...]]]) -> str:
@@ -617,34 +639,54 @@ def do_apply(args: argparse.Namespace, connection: str, principals: Sequence[str
                     connection, principals, None):
         print("Not confirmed; nothing was changed.", file=sys.stderr)
         return EXIT_ERROR
-    # Exclusive create: the undo path is claimed before the first change, and replaced with the full file after the run.
-    with restore_path.open("x", encoding="utf-8", newline="\n") as placeholder:
-        placeholder.write(render_restore_file(confirmed, stamp, []))
+    # ASHARIF 2026-12-24: each disabled job is committed at once, but the UNDO lines of the changing block arrive only
+    # when the block ends. The undo file is therefore written from a read-only inventory before the first change.
+    output, error, _ = _run(connection, inventory_script(principals, confirmed), run_base, "plan")
+    plan = parse_report(output)
+    planned = planned_undo(plan)
+    if error is not None:
+        print(f"team error: the inventory before the change failed, so nothing was changed: {error}", file=sys.stderr)
+        return EXIT_ERROR
+    if not plan.complete or plan.malformed or not all(_undo_values_ok(kind, values) for kind, values in planned):
+        print("team error: the inventory before the change could not be read completely; nothing was changed", file=sys.stderr)
+        return EXIT_ERROR
+    with restore_path.open("x", encoding="utf-8", newline="\n") as undo_file:
+        undo_file.write(render_restore_file(confirmed, stamp, planned))
 
     output, error, run_dir = _run(connection, apply_script(principals, confirmed), run_base, "apply")
     report = parse_report(output)
-    if report.undo:
-        restore_path.write_text(render_restore_file(confirmed, stamp, report.undo), encoding="utf-8", newline="\n")
+    finished = error is None and report.summary is not None and not report.malformed
+    if finished:
+        undo = report.undo
+    else:
+        # What the block reached is unknown: keep everything that was active, and anything it reported besides.
+        undo = planned + [item for item in report.undo if item not in planned]
+    if undo:
+        restore_path.write_text(render_restore_file(confirmed, stamp, undo), encoding="utf-8", newline="\n")
         print(f"Undo file: {restore_path}")
     else:
         restore_path.unlink(missing_ok=True)
-        print("No change was recorded, so no undo file was written.")
+        if finished:
+            print("No change was needed, so no undo file was written.")
 
     if report.identity is not None:
         db_unique, con_name, session_user = report.identity
         print(f"SYS_CONTEXT DB_UNIQUE_NAME={db_unique}  CON_NAME={con_name}  SESSION_USER={session_user}")
     if error is not None:
         print(f"team error: the apply stopped: {error}", file=sys.stderr)
+        if undo:
+            print(_UNKNOWN_STATE, file=sys.stderr)
         return EXIT_ERROR
     if report.summary is None:
-        print("team error: SQLcl did not confirm the apply; the result is unknown. Run --check.", file=sys.stderr)
+        print("team error: SQLcl did not confirm the apply.", file=sys.stderr)
+        print(_UNKNOWN_STATE, file=sys.stderr)
         return EXIT_ERROR
     changed, failed = report.summary
     for kind, name, message in report.failed:
         print(f"FAILED {kind} {name}: {message}", file=sys.stderr)
     print(f"Changed {changed} object(s), {failed} failure(s). Run logs: {run_dir}")
     if report.malformed:
-        print("warning: some output lines could not be read; the undo file may be incomplete", file=sys.stderr)
+        print("warning: some output lines could not be read; the undo file lists everything that was active before", file=sys.stderr)
     _print_reminders()
     if failed or report.malformed:
         return EXIT_ACTIVE

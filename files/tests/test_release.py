@@ -3938,6 +3938,110 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("not proven: app 130 (app source differs from Git commit", out)
 
+    def _exported_app_bundle(self, slug: str) -> Path:
+        """A committed bundle with app 130, and the two ignored files `team.sh export` leaves in the app folder."""
+        self._make_state_bundle(slug, apps=[130])
+        app_dir = self.root / "apps" / "APP_CODE" / "130"
+        (app_dir / "deployments").mkdir(parents=True)
+        (app_dir / "application.apx").write_text("app DEMO (\n  name: A\n)\n", encoding="utf-8", newline="\n")
+        for env in ("staging", "prod"):
+            (app_dir / "deployments" / f"{env}.json").write_text(json.dumps({
+                "workspace": {"name": "WS"}, "app": {"id": 130, "databaseSession": {"parsingSchema": "APP_CODE"}},
+            }) + "\n", encoding="utf-8", newline="\n")
+        (self.scripts_dir / "deploy.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8", newline="\n")
+        (self.scripts_dir / "publish_app.sh").write_text(
+            '#!/usr/bin/env bash\nprintf "%s\\nWS\\nAPP_CODE\\nconn\\nAPP_LOGIN\\nx\\n" "$PWD"\n',
+            encoding="utf-8", newline="\n")
+        (self.root / ".gitignore").write_text(
+            "scratch/\n*.local\napps/**/deployments/default.json\napps/**/apex-team-export.json\n",
+            encoding="utf-8", newline="\n")
+        self._git_init()
+        subprocess.run(["git", "add", ".gitignore"], cwd=self.root, stdin=subprocess.DEVNULL, check=True, capture_output=True)
+        self._git_commit_all("bundle with app")
+        (app_dir / "apex-team-export.json").write_text('{"exportedAt": "1"}\n', encoding="utf-8", newline="\n")
+        (app_dir / "deployments" / "default.json").write_text("{}\n", encoding="utf-8", newline="\n")
+        return app_dir
+
+    def test_prod_accepts_the_local_files_export_leaves_in_an_app_folder(self) -> None:
+        app_dir = self._exported_app_bundle("app-rel")
+        deployed: list[tuple[str, list[str]]] = []
+
+        def deployer(_root: Path, _app_id: int, env: str, _confirm: str, _values: object, *,
+                     app_source_dir: Path | None = None) -> None:
+            files = app_source_dir.rglob("*") if app_source_dir is not None else ()
+            names = sorted(p.relative_to(app_source_dir).as_posix() for p in files if p.is_file())
+            deployed.append((env, names))
+
+        code, out, err = self._run_cli(
+            ["run", "app-rel", "--env", "staging", "--confirm-target", "STAGEDB_UNQ"], app_deployer=deployer)
+        self.assertEqual(code, 0, out + err)
+        self._git_commit_all("staged")
+        # A new export changes only the baseline, so the bundle is still the one staging received.
+        (app_dir / "apex-team-export.json").write_text('{"exportedAt": "2"}\n', encoding="utf-8", newline="\n")
+        code, out, err = self._run_cli(["check", "app-rel", "--env", "prod"], app_deployer=deployer)
+        self.assertEqual(code, 0, out + err)
+        code, out, err = self._run_cli(
+            ["run", "app-rel", "--env", "prod", "--confirm-target", "PRODDB_UNQ"], app_deployer=deployer)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(deployed[-1], ("prod", ["application.apx", "deployments/prod.json", "deployments/staging.json"]))
+        self.assertTrue((app_dir / "apex-team-export.json").is_file(), "the DEV baseline must stay")
+
+    def test_prod_still_refuses_any_other_local_file_in_an_app_folder(self) -> None:
+        app_dir = self._exported_app_bundle("app-rel")
+        code, out, err = self._run_cli(
+            ["run", "app-rel", "--env", "staging", "--confirm-target", "STAGEDB_UNQ"], app_deployer=lambda *a, **k: None)
+        self.assertEqual(code, 0, out + err)
+        self._git_commit_all("staged")
+        run = ["run", "app-rel", "--env", "prod", "--confirm-target", "PRODDB_UNQ"]
+        for name, check_code in (("page.local", 1), ("new-page.apx", 0)):
+            with self.subTest(name=name):
+                (app_dir / name).write_text("x\n", encoding="utf-8", newline="\n")
+                code, out, err = self._run_cli(["check", "app-rel", "--env", "prod"])
+                self.assertEqual(code, check_code, out + err)
+                self.assertIn(name, out)
+                self.assertNotIn("apex-team-export.json", out + err)
+                code, out, err = self._run_cli(run, app_deployer=lambda *a, **k: self.fail("must not deploy"))
+                self.assertEqual(code, 1, out + err)
+                self.assertIn(name, err)
+                self.assertNotIn("apex-team-export.json", out + err)
+                (app_dir / name).unlink()
+
+    def test_prod_check_warns_about_what_only_the_run_refuses(self) -> None:
+        bundle = self._make_state_bundle("dirty-rel")
+        self._git_init()
+        self._git_commit_all("bundle")
+        self.assertEqual(self._run_cli(["run", "dirty-rel", "--env", "staging", "--confirm-target", "STAGEDB_UNQ"])[0], 0)
+        code, out, err = self._run_cli(["check", "dirty-rel", "--env", "prod"])
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("WARNING: release run would refuse now: --env prod requires a clean Git working tree", out)
+        self._git_commit_all("staged")
+        self.assertNotIn("would refuse now", self._run_cli(["check", "dirty-rel", "--env", "prod"])[1])
+        self.assertTrue((bundle / "state" / "staging.json").is_file())
+
+    def test_collected_source_always_ends_with_its_own_slash_line(self) -> None:
+        body = "PACKAGE BODY pkg_a IS\n  PROCEDURE p IS BEGIN NULL; END;\nEND;"
+        for tail in ("", " /* eof */", "\n/* eof */", "\n-- a/b/", "\n/"):
+            with self.subTest(tail=tail):
+                text = release._format_source_as_ddl("PACKAGE BODY", "PKG_A", "APP_CODE", body + tail)
+                lines = text.rstrip("\n").split("\n")
+                self.assertEqual(lines[-1], "/")
+                self.assertEqual(lines.count("/"), 1)
+        trigger = "CREATE OR REPLACE TRIGGER trg BEFORE INSERT ON t\nBEGIN\n  NULL;\nEND; /* eof */"
+        for tail in ("", '\nALTER TRIGGER "APP_CODE"."TRG" ENABLE;'):
+            with self.subTest(trigger_tail=tail):
+                text = release._format_collected_sql("TRIGGER", "TRG", "APP_CODE", {"ddl": trigger + tail})
+                self.assertEqual(text.rstrip("\n").split("\n")[-1], "/")
+
+    def test_framed_source_keeps_every_character_that_is_not_a_line_feed(self) -> None:
+        # str.splitlines() also breaks at these, and the parts are joined again without them.
+        source = "a\x85b\u2028c\u2029d\x1ce"
+        payload = json.dumps({"source": source}, ensure_ascii=False).replace("\\u001c", "\x1c")
+        for newline in ("\n", "\r\n"):
+            with self.subTest(newline=newline):
+                output = newline.join(["RELEASE_X_BEGIN", payload[:9], payload[9:].replace("\x1c", "\\u001c"),
+                                       "RELEASE_X_END", "RELEASE_X_VERIFIED", ""])
+                self.assertEqual(release._extract_framed_json(output, "X")["source"], source)
+
     # ASHARIF 2026-11-26: a step that drops an object (also inside EXECUTE IMMEDIATE) must find it absent live.
     _DROP_TRIGGER_STEP = (
         "DECLARE\n"

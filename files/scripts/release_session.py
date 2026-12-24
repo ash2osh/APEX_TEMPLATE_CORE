@@ -26,7 +26,8 @@ def _extract_framed_json(output: str, marker: str) -> dict[str, Any]:
     begin = f"RELEASE_{marker}_BEGIN"
     end = f"RELEASE_{marker}_END"
     verified = f"RELEASE_{marker}_VERIFIED"
-    lines = output.splitlines()
+    # Split at line feeds only: splitlines() also breaks at U+0085, U+2028 and others, and the join below would lose them.
+    lines = output.replace("\r\n", "\n").split("\n")
     try:
         start = lines.index(begin)
         finish = lines.index(end, start + 1)
@@ -333,6 +334,11 @@ def _format_ddl_owner_relative(text: str, object_type: str, source_schema: str) 
     return updated
 
 
+def _ends_with_slash_line(text: str) -> bool:
+    """Whether the last line is the '/' that ends a PL/SQL unit; a comment's closing */ is not one."""
+    return text.rstrip().rsplit("\n", 1)[-1].strip() == "/"
+
+
 def _format_source_as_ddl(object_type: str, object_name: str, schema: str, src: str) -> str:
     if not isinstance(src, str) or not src.strip():
         raise ReleaseError(f"{schema}.{object_name} ({object_type}) was not found or has empty source")
@@ -340,7 +346,7 @@ def _format_source_as_ddl(object_type: str, object_name: str, schema: str, src: 
     if not re.match(r"(?is)^\s*CREATE\b", cleaned):
         cleaned = "CREATE OR REPLACE " + cleaned.lstrip()
     if object_type in {"PACKAGE", "PACKAGE BODY", "PROCEDURE", "FUNCTION", "TRIGGER", "TYPE", "TYPE BODY"}:
-        if not cleaned.rstrip().endswith("/"):
+        if not _ends_with_slash_line(cleaned):
             cleaned += "\n/"
     elif not cleaned.rstrip().endswith(";"):
         cleaned += ";"
@@ -358,7 +364,7 @@ def _format_collected_sql(object_type: str, object_name: str, schema: str, item:
             if _TRIGGER_DISABLE_TAIL_RE.search(text):
                 if not text.endswith(";"):
                     text += ";"
-            elif not text.endswith("/"):
+            elif not _ends_with_slash_line(text):
                 text += "\n/"
         elif object_type == "VIEW" and not text.endswith((";", "/")):
             text += ";"
