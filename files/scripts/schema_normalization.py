@@ -218,6 +218,16 @@ def _remove_physical_options(tokens: list[_Token]) -> list[_Token]:
     return result
 
 
+def _remove_type_oid(tokens: list[_Token]) -> list[_Token]:
+    """Drop OID '<hex>' from the head of CREATE TYPE: every database makes up its own value."""
+    for index, token in enumerate(tokens):
+        if token.kind == "WORD" and token.value in {"AS", "IS", "UNDER"}:
+            break
+        if token.kind == "WORD" and token.value == "OID" and tokens[index + 1 : index + 2] and tokens[index + 1].kind == "LITERAL":
+            return tokens[:index] + tokens[index + 2 :]
+    return tokens
+
+
 def _canonical_ddl(definition: ObjectDefinition, target_owner: str, *, generated_name: str | None = None) -> tuple[str, ...]:
     tokens = _tokens(definition.raw_ddl)
     owner_mapped = _map_owner_tokens(tokens, target_owner)
@@ -239,6 +249,8 @@ def _canonical_ddl(definition: ObjectDefinition, target_owner: str, *, generated
 
     if definition.key.object_type in {"TABLE", "INDEX"}:
         owner_mapped = _remove_physical_options(owner_mapped)
+    if definition.key.object_type == "TYPE":
+        owner_mapped = _remove_type_oid(owner_mapped)
     if definition.key.object_type == "SEQUENCE":
         filtered = []
         index = 0
@@ -376,7 +388,7 @@ def normalization_coverage() -> dict:
         "exclusions": sorted(EXCLUDED_PROPERTIES),
         "exclusion_notes": [
             "storage, segment, tablespace, logging, compression, and physical allocation settings",
-            "object IDs, data object IDs, DDL timestamps, and optimizer statistics",
+            "object IDs, data object IDs, the OID of a type, DDL timestamps, and optimizer statistics",
             "sequence runtime LAST_NUMBER/restart position, including DDL START WITH values",
             "table and column comments",
             "security grants and application data",

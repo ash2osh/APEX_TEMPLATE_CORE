@@ -91,7 +91,11 @@ def _build_builtin_scenario(sc_id: str) -> Scenario:
             *req_checks,
             MappingProxyType({
                 "id": "req-sql-boolean-23ai",
-                "sql": "SELECT CASE WHEN DBMS_DB_VERSION.VERSION >= 23 THEN 1 ELSE 0 END FROM DUAL",
+                # ASHARIF 2026-12-24: DBMS_DB_VERSION.VERSION is a package constant, which SQL cannot read (ORA-06553).
+                "sql": (
+                    "SELECT CASE WHEN TO_NUMBER(SUBSTR(MAX(VERSION), 1, INSTR(MAX(VERSION), '.') - 1)) >= 23 "
+                    "THEN 1 ELSE 0 END FROM PRODUCT_COMPONENT_VERSION WHERE PRODUCT LIKE 'Oracle%'"
+                ),
                 "expected": 1,
             }),
             metadata_access_check("ALL_TAB_COLUMNS"),

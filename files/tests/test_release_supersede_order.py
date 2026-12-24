@@ -601,6 +601,14 @@ class SupersedeOrderTests(unittest.TestCase):
         code, out, err = self._run_cli(["check", "rel-later", "--env", "dev"])
         self.assertEqual(code, 0, out + err)
 
+    def test_running_the_closed_bundle_itself_does_not_stand_in_for_its_replacement(self) -> None:
+        # Seen live: the closed bundle ran, applied nothing and wrote its record; rel-later then passed without rel-new.
+        self._closed_dependency()
+        self.assertEqual(self._run_staging("rel-old")[0], 0)
+        code, out, _ = self._run_cli(["check", "rel-later", "--env", "staging"])
+        self.assertEqual(code, 1, out)
+        self.assertIn("rel-new must run on staging before rel-later (it replaces rel-old, which after names)", out)
+
     def test_after_a_closed_bundle_that_this_bundle_replaces_is_met(self) -> None:
         self._bundle("rel-old", [PKG_B])
         self._bundle("rel-new", [PKG_B2], after=["rel-old"])

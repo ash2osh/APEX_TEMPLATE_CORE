@@ -5,6 +5,7 @@ Part of `scripts.release`, which re-exports every name here.
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import json
 import os
@@ -19,14 +20,13 @@ from typing import Any
 from .db_targets import Target
 from .release_state import (
     LOCAL_APP_FILES, PARTIAL_STALE_DAYS, StateError, database_conflicts, effective_status, legacy_identity_schemas,
-    partial_invalid_baseline,
-    record_age_days, recorded_execution_plan, resumable_steps, select_steps, state_identities,
+    load_failed_prod, partial_invalid_baseline, record_age_days, recorded_execution_plan, resumable_steps, select_steps, state_identities,
 )
 from .sqlcl_session import bash_command
 from .release_base import (
     PreflightResult, ReleaseError, SCHEMA_VERSION, _is_reparse_or_symlink, _parse_bundle_slug, _safe_bundle_dir,
 )
-from .release_source import compute_source_sha256, normalize_source_for_hash
+from .release_source import _object_text_from_file, compute_source_sha256, normalize_source_for_hash
 from .release_fields import parse_features, parse_needs
 from .release_manifest import (
     _check_bundle_contents, _load_and_validate_manifest, _load_env, _resolve_env_file, _resolve_schema_target,
@@ -144,6 +144,10 @@ def _preflight_bundle(
     to_apply, skipped = select_steps(current_shas, env_state, full=full or env == "prod")
     # ASHARIF 2026-11-25: --resume skips the 01-ddl steps a failed run finished, while their text is unchanged.
     partial = _load_env_partial(bundle_dir, slug, env)
+    try:
+        failed_record = load_failed_prod(repo_root, slug) if env == "prod" else partial
+    except StateError as exc:
+        raise ReleaseError(str(exc)) from exc
     resumed: list[str] = []
     resume_baseline: dict[str, set[tuple[str, str]]] = {}
     resume_changed: list[str] = []
@@ -260,9 +264,18 @@ def _preflight_bundle(
                         tofile=f"bundle:{step.rel_file}",
                     )
                     diff_path.write_text("".join(diff_lines) or "(source whitespace/content differs)\n", encoding="utf-8", newline="\n")
+                    # ASHARIF 2026-12-24: on the DEV where the edit was made the new version is already live.
+                    stored = [
+                        compute_source_sha256(_object_text_from_file(step.object_type, schema, text)) for text in (live_text, proposed_text)
+                    ]
+                    hint = (
+                        f"; {env} already holds this bundle's version, so nothing is left to install"
+                        + ("" if env == "prod" else f": record it with scripts/team.sh release adopt {slug} --env {env}")
+                    ) if stored[0] == stored[1] else ""
                     failures.append(
                         f"patch baseSha256 mismatch for {schema}.{step.object_name} ({step.object_type}): "
                         f"expected {step.base_sha256[:12]}..., live {live_sha[:12]}... (diff: {diff_path.relative_to(repo_root).as_posix()})"
+                        + hint
                     )
 
     # What must already exist is tested on every check, run and --resume, before the backup and before any DDL.
@@ -303,6 +316,11 @@ def _preflight_bundle(
             ))
         except StateError as exc:
             raise ReleaseError(str(exc)) from exc
+        # Schemas without a step were not recorded before 2026-12-24; one that is missing here is read when the run starts.
+        for schema in (partial.get("beforeInvalids") or {}):
+            if schema not in resume_baseline:
+                with contextlib.suppress(StateError):
+                    resume_baseline.update(partial_invalid_baseline(partial, [schema]))
 
     run_set = set(to_apply) | set(drifted)
     steps = [s for s in all_steps if s.section == "verify" or s.rel_file in run_set]
@@ -325,6 +343,7 @@ def _preflight_bundle(
     else:
         apps_to_deploy = list(apps)
     staging_proof = "not-applicable"
+    proof_refusal: str | None = None
     if env == "prod":
         effective, mismatches = effective_status(
             manifest, current_shas, app_shas, staging_state,
@@ -334,19 +353,9 @@ def _preflight_bundle(
             staging_proof = "matched staging"
         else:
             staging_proof = "missing"
+            proof_refusal = _staging_refusal(slug, manifest, staging_state, mismatches, execution_plan, superseded_files)
             if enforce_staging_proof:
-                if manifest.get("status") != "staged" or staging_state is None:
-                    failures.append(
-                        f"release '{slug}' is not staged (status {manifest.get('status')!r}); "
-                        "run it on staging first, or pass --no-staging-proof"
-                    )
-                else:
-                    failures.append(
-                        "bundle differs from what staging received: " + ", ".join(mismatches)
-                        + "; " + ("re-run staging with --full" if any("execution plan" in item for item in mismatches)
-                                   else "rerun staging")
-                        + ", or pass --no-staging-proof"
-                    )
+                failures.append(proof_refusal)
 
     ords_steps = [s for s in steps if s.section == "ords"]
     missing_ords_backing_steps: list[str] = []
@@ -498,7 +507,37 @@ def _preflight_bundle(
         duplicate_notes=gate.duplicate_notes,
         warnings=gate.warnings,
         needs=needs_report,
+        failed_record=None if resume or full else failed_record,
+        proof_refusal=proof_refusal,
     )
+
+
+def _staging_refusal(
+    slug: str, manifest: Mapping[str, Any], staging_state: Mapping[str, Any] | None, mismatches: list[str],
+    plan: list[dict[str, str]], superseded: list[str],
+) -> str:
+    """Why production refuses a bundle without a matching staging record, and the step that solves it."""
+    override = ", or pass --no-staging-proof"
+    if manifest.get("status") != "staged":
+        return f"release '{slug}' is not staged (status {manifest.get('status')!r}); run it on staging first{override}"
+    if staging_state is None:
+        return (f"releases/{slug}/state/staging.json is missing although release.json says 'staged'; restore that file "
+                f"or run the release on staging again{override}")
+    text = "bundle differs from what staging received: " + ", ".join(mismatches)
+    recorded = recorded_execution_plan(staging_state, superseded)
+    files = {step["file"] for step in plan}
+    removed = [step["file"] for step in recorded or () if step["file"] not in files and step["section"] != "verify"]
+    if removed:
+        return (f"{text}; {', '.join(removed)} ran on staging and is no longer in the bundle, so production would not get "
+                f"the same result: put it back, or re-run staging with --full on a fresh copy{override}")
+    if "execution plan changed" in mismatches:
+        return (f"{text}; staging ran the steps in another order: put them back in that order (new steps go at the end of "
+                f"their list in release.json) and run it on staging once more, or re-run staging with --full if every step "
+                f"can run twice{override}")
+    if "missing execution plan" in mismatches and "executionPlan" in staging_state:
+        return (f"{text}; staging finished a failed run whose steps were moved in between: re-run staging with --full if "
+                f"every step can run twice{override}")
+    return f"{text}; run it on staging once more{override}"
 
 
 def cmd_check(
@@ -582,6 +621,7 @@ def cmd_check(
         "resumeChanged": pre.resume_changed,
         "appsToDeploy": pre.apps_to_deploy,
         "stagingProof": pre.staging_proof,
+        "stagingProofRefusal": pre.proof_refusal,
         "failures": failures,
     }
     if fmt == "json":
@@ -611,6 +651,8 @@ def cmd_check(
             print(f"  NOTE: {note}")
         if env == "prod":
             print(f"  Staging proof: {pre.staging_proof}")
+            if pre.proof_refusal:
+                print(f"  WARNING: release run would refuse now: {pre.proof_refusal}")
         if pre.unbacked_ords_steps:
             print(
                 "  WARNING: ORDS backup coverage: unbacked steps: "
@@ -707,9 +749,10 @@ def _plan_lines(pre: PreflightResult, slug: str, env: str, *, resume: bool) -> l
         age_text = f", {age:g} day(s) old" if age is not None else ""
         lines.append(
             f"  NOTE: a failed run left releases/{slug}/state/{env}.partial.json ({done} finished 01-ddl step(s), "
-            f"at {at}{age_text}). Add --resume to skip them; without it every step runs again."
+            f"at {at}{age_text}). " + ("Add --resume to skip them; without it every step runs again." if done else
+                                       "An object it left invalid still counts as new in this run.")
         )
-        if age is not None and age > PARTIAL_STALE_DAYS:
+        if done and age is not None and age > PARTIAL_STALE_DAYS:
             lines.append(
                 f"  WARNING: that failed-run record is older than {PARTIAL_STALE_DAYS} days; confirm the target "
                 "still holds the finished files before using --resume"

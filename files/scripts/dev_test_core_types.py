@@ -412,10 +412,6 @@ _COMPILER_SETTING_COLUMNS = (
     "PLSCOPE_SETTINGS",
     "CCFLAGS_STATUS",
     "PLSQL_CCFLAGS",
-    "CONTAINER_ID",
-    "CONTAINER_NAME",
-    "EDITION",
-    "DATABASE_VERSION",
 )
 _DATABASE_SCOPE_FIELDS = ("db_unique_name", "container_id", "container_name", "current_schema", "edition")
 _NULLABILITY_FALSE = {"N", "NO", "FALSE", "0"}
@@ -528,7 +524,9 @@ def _check_identities(
         or sessions != len(identities)
         or any(not isinstance(identity, Mapping) for identity in identities)
     ):
-        raise _ScenarioProblem("UNKNOWN", "Checks did not verify identity for every SQLcl session")
+        # ASHARIF 2026-12-24: checks refused before a session starts have no identity; their own error is the reason.
+        messages = [str(error.get("message")) for error in getattr(report, "errors", ()) if error.get("message")]
+        raise _ScenarioProblem("UNKNOWN", ": ".join(["Checks did not verify identity for every SQLcl session", *messages[:1]]))
     if any(not _identity_matches_target(identity, target) for identity in identities):
         raise _ScenarioProblem("UNKNOWN", "Checks observed an unexpected owner or non-DEV database identity")
     if expected_identity is not None and any(
@@ -1058,7 +1056,7 @@ def _datatype_checks(
     # The built-in creates empty fixtures and never inserts business data.
     for table in (source_table, copy_table):
         checks.append(QueryCheck(
-            f"fixture-empty-{table.casefold()}",
+            f"fixture-empty-{table.casefold().replace('_', '-')}",
             f"SELECT CASE WHEN (SELECT COUNT(*) FROM \"{target.schema}\".\"{table}\") = 0 "
             "THEN 1 ELSE 0 END FROM DUAL",
             1,
@@ -1274,16 +1272,13 @@ def _read_compiler_settings(
         "SELECT PLSQL_OPTIMIZE_LEVEL, PLSQL_CODE_TYPE, PLSQL_DEBUG, "
         "PLSQL_WARNINGS, NLS_LENGTH_SEMANTICS, PLSCOPE_SETTINGS, "
         "CASE WHEN PLSQL_CCFLAGS IS NULL THEN 'NULL' ELSE 'VALUE' END AS CCFLAGS_STATUS, "
-        "PLSQL_CCFLAGS, "
-        "NVL(SYS_CONTEXT('USERENV', 'CON_ID'), '0') AS CONTAINER_ID, "
-        "NVL(SYS_CONTEXT('USERENV', 'CON_NAME'), 'NON-CDB') AS CONTAINER_NAME, "
-        "NVL(SYS_CONTEXT('USERENV', 'CURRENT_EDITION_NAME'), '<NONEDITIONED>') AS EDITION, "
-        "TO_CHAR(DBMS_DB_VERSION.VERSION) || '.' || TO_CHAR(DBMS_DB_VERSION.RELEASE) AS DATABASE_VERSION "
+        "PLSQL_CCFLAGS "
         "FROM ALL_PLSQL_OBJECT_SETTINGS "
         f"WHERE OWNER = '{target.schema}' AND NAME = '{proc_name}' AND TYPE = 'PROCEDURE'"
     )
     try:
-        captured = read_rows(target, query, context, run, max_rows=1, runner=runner)
+        # ASHARIF 2026-12-24: container, edition and version come with the identity; a query may not ask for them.
+        captured = read_rows(target, query, context, run, max_rows=1, runner=runner, full_identity=True)
     except Exception as error:
         raise _ScenarioProblem("UNKNOWN", f"Compiler settings capture failed: {error}") from error
     if (
@@ -1306,17 +1301,9 @@ def _read_compiler_settings(
         raise _ScenarioProblem("UNKNOWN", "Compiler settings query observed a different live database identity")
 
     row = rows[0]
-    required_values = (*_COMPILER_SETTING_COLUMNS[:6], *_COMPILER_SETTING_COLUMNS[8:])
-    if any(key not in row or row[key] is None for key in required_values):
+    if any(key not in row or row[key] is None for key in _COMPILER_SETTING_COLUMNS[:6]):
         raise _ScenarioProblem("UNKNOWN", "Compiler settings capture omitted a required setting")
-    full_identity = {
-        **observed_identity,
-        "container_id": str(row.get("CONTAINER_ID", "")),
-        "container_name": str(row.get("CONTAINER_NAME", "")),
-        "edition": str(row.get("EDITION", "")),
-        "database_version": str(row.get("DATABASE_VERSION", "")),
-    }
-    if not _same_scenario_identity(expected_identity, full_identity):
+    if not _same_scenario_identity(expected_identity, observed_identity):
         raise _ScenarioProblem("UNKNOWN", "Compiler settings query observed a different live database identity or scope")
     ccflags_status = row.get("CCFLAGS_STATUS")
     if ccflags_status == "NULL":

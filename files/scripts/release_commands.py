@@ -59,15 +59,19 @@ def _release_folders(repo_root: Path) -> tuple[list[dict[str, Any]], list[dict[s
         for child in sorted(releases_dir.iterdir(), key=lambda p: p.name):
             if not child.is_dir() or child.is_symlink():
                 continue
-            manifest_path = child / "release.json"
-            if not manifest_path.is_file():
+            if child.name.startswith("."):
                 continue
+            manifest_path = child / "release.json"
             # ASHARIF 2026-12-24: this list opens every session, so one bad release.json must not hide the other folders.
             unreadable: str | None = None
+            data: dict[str, Any] = {}
             try:
-                data = _read_json_object(manifest_path, f"releases/{child.name}/release.json")
+                if manifest_path.is_file():
+                    data = _read_json_object(manifest_path, f"releases/{child.name}/release.json")
+                else:
+                    unreadable = "release.json is missing"
             except ReleaseError as exc:
-                data, unreadable = {}, str(exc)
+                unreadable = str(exc)
             schemas = data.get("schemas")
             entry = {
                 "slug": child.name,
@@ -81,6 +85,8 @@ def _release_folders(repo_root: Path) -> tuple[list[dict[str, Any]], list[dict[s
                 **_folder_fields(data),
                 "superseded": False,
                 "unreadable": unreadable,
+                # Why check and run refuse the folder although release.json itself can be read.
+                "problem": unreadable,
             }
             if unreadable is not None:
                 drafts.append({**entry, "effectiveStatus": "unknown", "notOnStaging": [], "label": f"unreadable: {unreadable}"})
@@ -102,6 +108,7 @@ def _release_folders(repo_root: Path) -> tuple[list[dict[str, Any]], list[dict[s
             except ReleaseError as exc:
                 entry["effectiveStatus"] = "unknown"
                 entry["notOnStaging"] = []
+                entry["problem"] = str(exc)
                 entry["label"] = f"{entry['status']}, unreadable: {exc}"
             if entry["status"] == "deployed":
                 deployed.append(entry)

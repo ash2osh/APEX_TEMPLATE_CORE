@@ -24,16 +24,24 @@ from .release_session import (
 )
 from .sqlcl_session import driver_epilogue
 
-# Any object, also with a name built at run time. ALTER TABLE ... DROP CONSTRAINT x DROP INDEX names no object of its own.
+# Any object, also with a name built at run time. An ALTER statement with a DROP clause drops no object of its own.
 _DROP_RE = re.compile(
-    r"(?i)\bDROP\s+(?:TABLE|PACKAGE|VIEW|MATERIALIZED\s+VIEW|SEQUENCE|PROCEDURE|FUNCTION|TRIGGER|TYPE|(?:PUBLIC\s+)?SYNONYM"
-    r"|INDEX(?!\s*(?:[;']|\Z)))\b"
+    r"(?i)\bDROP\s+(?:TABLE|PACKAGE|VIEW|MATERIALIZED\s+(?:VIEW|ZONEMAP)|SEQUENCE|PROCEDURE|FUNCTION|TRIGGER|TYPE"
+    r"|(?:PUBLIC\s+)?(?:SYNONYM|DATABASE\s+LINK)|(?:VECTOR\s+)?INDEX|INDEXTYPE|OPERATOR|LIBRARY|CONTEXT|DIRECTORY"
+    r"|JAVA\s+(?:SOURCE|CLASS|RESOURCE)|MLE\s+(?:MODULE|ENV)|PROPERTY\s+GRAPH|DOMAIN|ASSERTION"
+    r"|JSON\s+(?:RELATIONAL\s+)?DUALITY\s+VIEW|ANALYTIC\s+VIEW|HIERARCHY|(?:ATTRIBUTE\s+)?DIMENSION|CLUSTER|EDITION"
+    r"|USER|ROLE|PROFILE|TABLESPACE|AUDIT\s+POLICY)\b"
 )
+_STATEMENT_START_RE = re.compile(r"(?m);|'|^[ \t]*/[ \t]*$")
+_ALTER_START_RE = re.compile(r"(?im)^\W*ALTER\b")
 _ALTER_TABLE_RE = re.compile(rf"(?is)\bALTER\s+TABLE\s+{_DDL_QUALIFIED_IDENT}([^;]*)")
 _REMOVED_COLUMN_RE = re.compile(
     rf"(?is)\b(?:DROP|SET\s+UNUSED)\s*(?:\s+COLUMN\s+({_DDL_IDENT_PART})|\(([^)]*)\))|\bRENAME\s+COLUMN\s+({_DDL_IDENT_PART})\s+TO\b"
 )
 _RENAMED_TABLE_RE = re.compile(rf"(?is)\A\s*RENAME\s+TO\s+{_DDL_IDENT_PART}")
+_RENAMED_OTHER_RE = re.compile(rf"(?is)\bALTER\s+(INDEX|TRIGGER)\s+{_DDL_QUALIFIED_IDENT}\s+RENAME\s+TO\b")
+_RENAME_STATEMENT_RE = re.compile(rf"(?is)\bRENAME\s+({_DDL_IDENT_PART})\s+TO\s+{_DDL_IDENT_PART}")
+_RENAME_STATEMENT_TYPES = ("TABLE", "VIEW", "SEQUENCE", "SYNONYM")  # RENAME a TO b does not say which one it is
 _ADD_COLUMN_RE = re.compile(rf"(?is)\bALTER\s+TABLE\s+{_DDL_QUALIFIED_IDENT}\s+ADD\b\s*([^;]*)")
 _RENAME_COLUMN_RE = re.compile(
     rf"(?is)\bALTER\s+TABLE\s+{_DDL_QUALIFIED_IDENT}\s+RENAME\s+COLUMN\s+{_DDL_IDENT_PART}\s+TO\s+({_DDL_IDENT_PART})"
@@ -43,6 +51,7 @@ _RELATION_TYPES = ("TABLE", "VIEW", "MATERIALIZED VIEW")
 # A string holds SQL when it begins like a statement and is not the text of a message or a comment.
 _SQL_STRING_RE = re.compile(r"(?is)\A(?:N?Q'.|N?')\s*(?:CREATE|ALTER|DROP|BEGIN|DECLARE)\b")
 _MESSAGE_CONTEXT_RE = re.compile(r"(?i)(?:\bIS|\bPUT(?:_LINE)?\s*\(|\bRAISE_APPLICATION_ERROR\s*\([^,()]*,)\s*\Z")
+_DYNAMIC_RENAME_RE = re.compile(r"(?is)\bEXECUTE\s+IMMEDIATE\s*\Z")
 _FUNCTION_ERROR = "the query names a database function"
 _LABEL_IN_DRIVER = 200  # characters of a need's label in the driver's marker line
 
@@ -51,15 +60,20 @@ _LABEL_IN_DRIVER = 200  # characters of a need's label in the driver's marker li
 
 
 def _statement_text(sql_text: str, *, dynamic: bool = True) -> str:
-    """The SQL text without comments and strings; with dynamic, strings that hold a statement stay."""
+    """The SQL text without comments and strings; with dynamic, strings that hold a statement stay.
+
+    A quoted name with a lower-case letter becomes "": it is another object than the upper-case name a need holds.
+    """
 
     def replace(match: re.Match[str]) -> str:
         if match["comment"]:
             return " "
         if match["string"] is None:
-            return match[0]  # a quoted name
+            return match[0] if match[0] == match[0].upper() else '""'
         before = sql_text[max(0, match.start() - 200):match.start()]
         if dynamic and _SQL_STRING_RE.match(match[0]) and not _MESSAGE_CONTEXT_RE.search(before):
+            return match[0]
+        if dynamic and _DYNAMIC_RENAME_RE.search(before) and _RENAME_STATEMENT_RE.search(match[0]):
             return match[0]
         return "' '"
 
@@ -130,6 +144,15 @@ def _bundle_drops(
             name = _split_ddl_schema_obj(match.group(2), match.group(3), step.schema)
             if name is not None:
                 objects.setdefault((name[0], " ".join(match.group(1).upper().split()), name[1]), step.rel_file)
+        for match in _RENAMED_OTHER_RE.finditer(cleaned):
+            name = _split_ddl_schema_obj(match.group(2), match.group(3), step.schema)
+            if name is not None:
+                objects.setdefault((name[0], match.group(1).upper(), name[1]), step.rel_file)
+        for match in _RENAME_STATEMENT_RE.finditer(cleaned):
+            renamed = _clean_ddl_ident(match.group(1))
+            if renamed is not None:
+                for kind in _RENAME_STATEMENT_TYPES:
+                    objects.setdefault((step.schema, kind, renamed), step.rel_file)
         for match in _ALTER_TABLE_RE.finditer(cleaned):
             table = _split_ddl_schema_obj(match.group(1), match.group(2), step.schema)
             if table is None:
@@ -188,6 +211,15 @@ def _self_installed_needs(
     return failures
 
 
+def _drops_an_object(text: str) -> bool:
+    """True when a statement of the text drops an object; a DROP clause of an ALTER statement does not count."""
+    for match in _DROP_RE.finditer(text):
+        statement = _STATEMENT_START_RE.split(text[:match.start()])[-1]
+        if _ALTER_START_RE.search(statement) is None:
+            return True
+    return False
+
+
 def _drop_warning(
     needs: Sequence[Need], steps: Sequence[BundleStep], step_texts: Mapping[str, str] | None
 ) -> list[str]:
@@ -197,7 +229,7 @@ def _drop_warning(
     files = [
         step.rel_file for step in steps
         if step.section != "verify"
-        and _DROP_RE.search(_statement_text(_step_text(step, step_texts), dynamic=step.section != "code"))
+        and _drops_an_object(_statement_text(_step_text(step, step_texts), dynamic=step.section != "code"))
     ]
     if not files:
         return []

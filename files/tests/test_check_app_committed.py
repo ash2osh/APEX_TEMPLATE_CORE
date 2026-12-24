@@ -1,0 +1,87 @@
+"""A production deployment takes committed application source only."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import _test_subprocess_safety  # noqa: F401
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts/check_app_committed.py"
+
+
+class CheckAppCommittedTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.app = self.root / "apps/APP_CODE/100"
+        (self.app / "pages").mkdir(parents=True)
+        self.page = self.app / "pages/p00001 home.apx"
+        self.page.write_text("page 1 ()\n", encoding="utf-8", newline="\n")
+        (self.root / ".gitignore").write_text("apex-team-export.json\n", encoding="utf-8", newline="\n")
+
+    def _git(self, *arguments: str) -> None:
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *arguments], cwd=self.root,
+                       check=True, capture_output=True, stdin=subprocess.DEVNULL)
+
+    def _commit(self) -> None:
+        self._git("init", "-q")
+        self._git("add", "-A")
+        self._git("commit", "-q", "-m", "app")
+
+    def _run(self, *arguments: str) -> tuple[int, str]:
+        result = subprocess.run([sys.executable, str(SCRIPT), str(self.root), str(self.app), *arguments],
+                                capture_output=True, stdin=subprocess.DEVNULL, check=False)
+        return result.returncode, result.stderr.decode("utf-8")
+
+    def test_committed_source_passes_and_files_outside_the_app_do_not_matter(self) -> None:
+        self._commit()
+        (self.root / "notes.txt").write_text("x", encoding="utf-8")
+        (self.app / "apex-team-export.json").write_text("{}", encoding="utf-8")
+        self.assertEqual(self._run("--env", "prod"), (0, ""))
+
+    def test_a_changed_staged_new_or_deleted_file_is_refused_on_production(self) -> None:
+        self._commit()
+        new = self.app / "pages/p00002.apx"
+        cases = (
+            ("changed", lambda: self.page.write_text("page 1 (x)\n", encoding="utf-8", newline="\n"), "p00001 home.apx"),
+            ("staged", lambda: self._git("add", "-A"), "p00001 home.apx"),
+            ("new", lambda: (self._git("commit", "-q", "-m", "x"), new.write_text("y", encoding="utf-8")), "p00002.apx"),
+            ("deleted", lambda: (new.unlink(), self.page.unlink()), "p00001 home.apx"),
+        )
+        for name, change, expected in cases:
+            with self.subTest(name):
+                change()
+                code, err = self._run("--env", "prod")
+                self.assertEqual(code, 2)
+                self.assertIn("1 file(s) of apps/APP_CODE/100 are not committed: apps/APP_CODE/100/pages/" + expected, err)
+                self.assertIn("commit or stash them first", err)
+
+    def test_staging_and_a_printed_runbook_only_warn(self) -> None:
+        self._commit()
+        self.page.write_text("page 1 (x)\n", encoding="utf-8", newline="\n")
+        for arguments in (("--env", "staging"), ("--env", "prod", "--warn-only")):
+            with self.subTest(arguments):
+                code, err = self._run(*arguments)
+                self.assertEqual(code, 0)
+                self.assertIn("WARNING: 1 file(s) of apps/APP_CODE/100 are not committed", err)
+
+    def test_a_folder_outside_git_is_a_note(self) -> None:
+        code, err = self._run("--env", "prod")
+        self.assertEqual(code, 0)
+        self.assertIn("NOTE: Git cannot tell whether apps/APP_CODE/100 is committed", err)
+
+    def test_a_long_list_is_cut(self) -> None:
+        self._commit()
+        for number in range(8):
+            (self.app / f"n{number}.apx").write_text("x", encoding="utf-8")
+        self.assertIn("8 file(s)", self._run("--env", "prod")[1])
+        self.assertIn("n4.apx and 3 more", self._run("--env", "prod")[1])
+
+
+if __name__ == "__main__":
+    unittest.main()

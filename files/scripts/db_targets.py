@@ -213,7 +213,15 @@ def resolve_target(
     if len(set(schemas)) != len(schemas):
         raise TargetResolutionError(f"{schema_key} must not repeat a schema")
     dev_schemas = configured_migration_schemas(values, "dev") if operation == "migration" else None
-    index = _select_index(values, environment, schemas, schema, schema_key, dev_schemas)
+    try:
+        index = _select_index(values, environment, schemas, schema, schema_key, dev_schemas)
+    except TargetResolutionError as error:
+        if operation != "migration" or schema is None or "MIGRATION" in schema_key:
+            raise
+        prefix = {"dev": "", "staging": "STAGING_", "prod": "PROD_"}[environment] + "MIGRATION_"
+        raise TargetResolutionError(
+            f"{error}; to release into another schema, set {prefix}SCHEMA, {prefix}SQLCL_CONNECTION and {prefix}EXPECTED_USER"
+        ) from None
     connection, expected_user, target_schema = connections[index], users[index], schemas[index]
     if SQLCL_ALIAS.fullmatch(connection) is None:
         raise TargetResolutionError(f"{connection_key} contains unsupported characters")

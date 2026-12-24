@@ -13,7 +13,9 @@ from .sqlcl_session import RESTRICTED_DRIVER_MARKER, driver_epilogue
 from .release_base import BundleStep, _sql_literal
 from .release_source import compute_source_sha256, normalize_source_for_hash
 from .release_manifest import _step_text
-from .release_session import _plsql_emit_clob_lines, _plsql_identity_lines
+from .release_session import (
+    _PLSQL_SOURCE_LINE_VARS, _plsql_emit_clob_lines, _plsql_identity_lines, _plsql_read_source_lines,
+)
 
 
 def _apply_session_prelude(target: Target) -> list[str]:
@@ -142,6 +144,7 @@ def _patch_base_guard_lines(target: Target, step: BundleStep, expected_source: s
         "  l_line           VARCHAR2(32767);",
         "  l_started        BOOLEAN := FALSE;",
         "  l_pending_blanks PLS_INTEGER := 0;",
+        *_PLSQL_SOURCE_LINE_VARS,
         "  l_code_type_re   CONSTANT VARCHAR2(200) := '^[[:space:]]*ALTER[[:space:]]+SESSION[[:space:]]+SET[[:space:]]+PLSQL_' || 'CODE_TYPE[[:space:]]*=[[:space:]]*INTERPRETED[[:space:]]*;?[[:space:]]*$';",
         "  PROCEDURE cleanup_lobs IS",
         "  BEGIN",
@@ -154,11 +157,7 @@ def _patch_base_guard_lines(target: Target, step: BundleStep, expected_source: s
         "  DBMS_LOB.CREATETEMPORARY(l_live, TRUE);",
         "  DBMS_LOB.CREATETEMPORARY(l_expected, TRUE);",
         *append_lines,
-        "  FOR r IN (SELECT text FROM ALL_SOURCE",
-        f"             WHERE OWNER = {q_schema} AND TYPE = {q_type} AND NAME = {q_name}",
-        "             ORDER BY line) LOOP",
-        "    DBMS_LOB.APPEND(l_raw, TO_CLOB(r.text));",
-        "  END LOOP;",
+        *_plsql_read_source_lines(q_schema, q_type, q_name, "l_raw"),
     ]
     if step.object_type in {"VIEW", "TRIGGER"}:
         lines.extend([
@@ -377,8 +376,11 @@ def _render_apply_driver(
     preflight_con_name: str | None = None,
     patch_sources: Mapping[tuple[str, str], str] | None = None,
     step_texts: Mapping[str, str] | None = None,
+    check_steps: Sequence[BundleStep] | None = None,
 ) -> str:
     """Render 1 SQLcl driver for single-schema bundles: target guard, 01-ddl -> 02-code -> 03-ords, ALL_ERRORS, after-invalids.
+
+    check_steps are the code steps the last part looks at; without them it is the applied ones.
 
     The before-invalids baseline is read in its own read-only session first (_render_before_invalids_driver), as for
     multi-schema bundles: SQLcl 26.3 was seen dropping DBMS_OUTPUT printed before a package-body compile in the same
@@ -396,7 +398,7 @@ def _render_apply_driver(
         lines.extend(_sql_step_lines(target, code_steps, confirm_target=confirm_target, preflight_con_name=preflight_con_name, allow_existing=allow_existing, patch_sources=patch_sources, step_texts=step_texts))
     if ords_steps:
         lines.extend(_sql_step_lines(target, ords_steps, confirm_target=confirm_target, preflight_con_name=preflight_con_name, allow_existing=allow_existing, patch_sources=patch_sources, step_texts=step_texts))
-    lines.extend(_post_apply_lines(target, code_steps))
+    lines.extend(_post_apply_lines(target, code_steps if check_steps is None else check_steps))
     lines.extend([driver_epilogue(True), ""])
     return "\n".join(lines)
 

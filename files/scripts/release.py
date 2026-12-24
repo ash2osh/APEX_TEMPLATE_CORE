@@ -139,6 +139,7 @@ from .release_drivers import (
 from .release_record import (
     _call_app_deployer, _capture_live_hashes, _interrupt_on_signals, _invoke_app_deploy, _record_run_state,
 )
+from .release_invalids import _capture_before_invalids, _check_post_apply, _recompile_and_check
 from .release_run import (
     cmd_run,
 )
@@ -174,7 +175,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_collect.add_argument("bundle", help="Release slug or releases/<slug>")
     p_collect.add_argument("--from", dest="from_env", choices=ENVIRONMENTS, default="dev")
     p_collect.add_argument("--schema", required=True, help="Oracle schema name")
-    p_collect.add_argument("--object", dest="object_spec", required=True, help="TYPE:NAME (e.g. PACKAGE_BODY:ORDERS_PKG)")
+    p_collect.add_argument(
+        "--object", dest="object_specs", action="append", required=True,
+        help="TYPE:NAME (e.g. PACKAGE_BODY:ORDERS_PKG); repeat for more, in the order they must be created",
+    )
     p_collect.add_argument("--mode", choices=sorted(CODE_MODES), required=True)
     p_collect.add_argument("--target-env", choices=ENVIRONMENTS, help="Target environment for --mode patch baseSha256")
     p_collect.add_argument("--file", dest="file_arg", help="Optional relative file path under 02-code/")
@@ -276,18 +280,24 @@ def main(
                 runner=runner,
             )
         if args.subcommand == "collect":
-            return cmd_collect(
-                repo_root,
-                args.bundle,
-                from_env=args.from_env,
-                schema_arg=args.schema,
-                object_spec=args.object_spec,
-                mode=args.mode,
-                target_env=args.target_env,
-                file_arg=args.file_arg,
-                environ=environ,
-                runner=runner,
-            )
+            if args.file_arg and len(args.object_specs) > 1:
+                raise ReleaseUsageError("--file names one file; leave it out for more than one --object")
+            for object_spec in args.object_specs:
+                _normalize_object_spec(object_spec)
+            for object_spec in args.object_specs:
+                cmd_collect(
+                    repo_root,
+                    args.bundle,
+                    from_env=args.from_env,
+                    schema_arg=args.schema,
+                    object_spec=object_spec,
+                    mode=args.mode,
+                    target_env=args.target_env,
+                    file_arg=args.file_arg,
+                    environ=environ,
+                    runner=runner,
+                )
+            return 0
         if args.subcommand == "check":
             return cmd_check(
                 repo_root,
@@ -323,6 +333,10 @@ def main(
         print(f"release error: {exc}", file=sys.stderr)
         return 2
     except ReleaseError as exc:
+        print(f"release refused: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        # A folder without write permission or a full disk: name it instead of printing a traceback.
         print(f"release refused: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

@@ -121,6 +121,23 @@ class SchemaNormalizationTests(unittest.TestCase):
         target_body = definition("APP_STAGE", "P", "PACKAGE BODY", "CREATE PACKAGE BODY APP_STAGE.P AS PROCEDURE RUN IS BEGIN RAISE_APPLICATION_ERROR(-20001, 'different'); END; END;")
         self.assertNotEqual(normalize_pair(source_body, target_body)[0], normalize_pair(source_body, target_body)[1])
 
+    def test_the_type_oid_of_each_database_is_no_difference(self) -> None:
+        # DBMS_METADATA prints OID '<hex>', a value every database makes up for itself.
+        text = "CREATE OR REPLACE EDITIONABLE TYPE \"{owner}\".\"LINE_T\" {oid}AS OBJECT (ID NUMBER, NOTE VARCHAR2({size}))"
+        source = definition("APP_DEV", "LINE_T", "TYPE", text.format(owner="APP_DEV", oid="OID '1A2B' ", size=20))
+        for oid, size, equal in (("OID '3C4D' ", 20, True), ("", 20, True), ("OID '3C4D' ", 30, False)):
+            with self.subTest(oid=oid, size=size):
+                target = definition("APP_STAGE", "LINE_T", "TYPE", text.format(owner="APP_STAGE", oid=oid, size=size))
+                left, right = normalize_pair(source, target)
+                self.assertEqual(left == right, equal)
+        # Only the clause of the type itself: the word stays in any other place.
+        for name, ddl in (("PROCEDURE", "CREATE PROCEDURE {o}.P IS BEGIN RUN(OID '{v}'); END;"),
+                          ("TYPE", "CREATE TYPE {o}.P AS OBJECT (OID NUMBER, A VARCHAR2({v}))")):
+            with self.subTest(object_type=name):
+                left, right = normalize_pair(definition("APP_DEV", "P", name, ddl.format(o="APP_DEV", v=1)),
+                                             definition("APP_STAGE", "P", name, ddl.format(o="APP_STAGE", v=2)))
+                self.assertNotEqual(left, right)
+
     def test_generated_constraint_name_is_reconciled_only_with_catalog_evidence(self) -> None:
         source = definition(
             "APP_DEV", "SYS_C123", "CONSTRAINT",

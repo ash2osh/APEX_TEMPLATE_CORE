@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -429,8 +430,12 @@ def compare_snapshots(source: SchemaSnapshot, target: SchemaSnapshot, selection:
     # supposedly complete snapshot is an extraction failure, never a missing
     # object claim.
     if not self_comparison:
+        # A side whose snapshot failed as a whole has said so above; one line per object would hide that reason.
+        failed_sides = {error.get("side") for error in selection.errors if error.get("code") == "SNAPSHOT_UNAVAILABLE"}
         for name, object_type in selection.keys:
             for side, snapshot in (("source", source), ("target", target)):
+                if side in failed_sides:
+                    continue
                 owner = str(snapshot.identity.get("current_schema", ""))
                 key = ObjectKey(owner, name, object_type)
                 if key in snapshot.inventory and key not in snapshot.objects:
@@ -529,7 +534,8 @@ def render_report(report: ComparisonReport, output_format: str) -> str:
     for difference in report.differences:
         kind = difference.get("kind", "UNKNOWN/UNSUPPORTED")
         if kind == "UNKNOWN/UNSUPPORTED":
-            lines.append(f"{kind} [{difference.get('code', 'UNKNOWN')}]: {difference.get('message', '')}")
+            about = " ".join(str(difference[key]) for key in ("side", "object_type", "type", "name") if difference.get(key))
+            lines.append(f"{kind} [{difference.get('code', 'UNKNOWN')}]{f' {about}' if about else ''}: {difference.get('message', '')}")
             continue
         lines.append(f"{kind}: {difference.get('object_type')} {difference.get('name')}")
         for side in ("source", "target"):
@@ -1128,7 +1134,8 @@ def render_environment_report(report: Mapping, output_format: str) -> str:
         f"{report['source']['environment']} ({report['source']['schema']}) -> {report['target']['environment']} ({report['target']['schema']})",
         f"Readiness: {report['readiness']} (exit {report['exit_code']})",
     ]
-    for title, key in (("Blockers", "blockers"), ("Differences", "differences"), ("Identical", "identical")):
+    bullet = "- " if markdown else "  "
+    for title, key in (("Blockers", "blockers"), ("Differences", "differences")):
         lines.extend(("", f"## {title}" if markdown else title))
         rows = report[key]
         if not rows:
@@ -1142,6 +1149,11 @@ def render_environment_report(report: Mapping, output_format: str) -> str:
                 changed_fields = row.get("fields", [])
                 field_note = f" (fields: {', '.join(changed_fields)})" if changed_fields else ""
                 lines.append(f"{prefix}{row['classification']}: {row['section']} {row['name']}{field_note}")
+    # ASHARIF 2026-12-24: public synonyms alone are over 14,000 identical records, which hid the differences.
+    lines.extend(("", "## Identical" if markdown else "Identical"))
+    counts = Counter(row["section"] for row in report["identical"])
+    lines.extend(f"{bullet}{section}: {count}" for section, count in sorted(counts.items()))
+    lines.append(f"{bullet}(--format json lists each one)" if counts else f"{bullet}None")
     lines.extend(("", "## Not compared" if markdown else "Not compared"))
     lines.extend(f"- {item}" if markdown else f"  - {item}" for item in report["notCompared"])
     return "\n".join(lines)

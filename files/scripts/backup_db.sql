@@ -247,9 +247,11 @@ WHERE LOWER('&&object_scope') = 'tables'
   )
 ORDER BY s.sequence_name;
 
+-- DBMS_METADATA puts the semicolon right behind the view text. Behind a last line comment it would be part of that
+-- comment, so it goes on the next line there.
 SELECT 'SPOOL database/&&spool_schema/views/' || REPLACE(view_name, '$', '-S-') || '.sql'
-       || CHR(10) || 'SELECT DBMS_METADATA.GET_DDL(''VIEW'', ''' || view_name
-       || ''', ''&&target_schema'') FROM DUAL' || CHR(59)
+       || CHR(10) || 'SELECT REGEXP_REPLACE(DBMS_METADATA.GET_DDL(''VIEW'', ''' || view_name
+       || ''', ''&&target_schema''), ''(--[^'' || CHR(10) || '']*)'' || CHR(59) || ''[[:space:]]*$'', ''\1'' || CHR(10) || CHR(59)) FROM DUAL' || CHR(59)
        || CHR(10) || 'SPOOL OFF'
 FROM all_views views_to_export
 WHERE LOWER('&&object_scope') = 'code'
@@ -269,9 +271,16 @@ WHERE LOWER('&&object_scope') = 'code'
   )
 ORDER BY view_name;
 
+-- GET_DDL damages a multi-byte character that sits at byte 4,000 of a long source line, so an object with such a line
+-- is printed by backup_db_long_lines.sql, which puts the character back.
 SELECT 'SPOOL database/&&spool_schema/packages/' || REPLACE(object_name, '$', '-S-') || '_SPEC.sql'
-       || CHR(10) || 'SELECT DBMS_METADATA.GET_DDL(''PACKAGE_SPEC'', ''' || object_name
-       || ''', ''&&target_schema'') FROM DUAL' || CHR(59)
+       || CHR(10) || CASE WHEN EXISTS (
+            SELECT 1 FROM all_source long_line
+            WHERE long_line.owner = objects_to_export.owner AND long_line.name = objects_to_export.object_name
+              AND long_line.type = 'PACKAGE' AND LENGTHB(long_line.text) = 4000
+          ) THEN '@scripts/backup_db_long_lines.sql PACKAGE_SPEC ' || object_name
+          ELSE 'SELECT DBMS_METADATA.GET_DDL(''PACKAGE_SPEC'', ''' || object_name
+       || ''', ''&&target_schema'') FROM DUAL' || CHR(59) END
        || CHR(10) || 'SPOOL OFF'
 FROM all_objects objects_to_export
 WHERE LOWER('&&object_scope') = 'code'
@@ -293,8 +302,13 @@ WHERE LOWER('&&object_scope') = 'code'
 ORDER BY object_name;
 
 SELECT 'SPOOL database/&&spool_schema/packages/' || REPLACE(object_name, '$', '-S-') || '_BODY.sql'
-       || CHR(10) || 'SELECT DBMS_METADATA.GET_DDL(''PACKAGE_BODY'', ''' || object_name
-       || ''', ''&&target_schema'') FROM DUAL' || CHR(59)
+       || CHR(10) || CASE WHEN EXISTS (
+            SELECT 1 FROM all_source long_line
+            WHERE long_line.owner = objects_to_export.owner AND long_line.name = objects_to_export.object_name
+              AND long_line.type = 'PACKAGE BODY' AND LENGTHB(long_line.text) = 4000
+          ) THEN '@scripts/backup_db_long_lines.sql PACKAGE_BODY ' || object_name
+          ELSE 'SELECT DBMS_METADATA.GET_DDL(''PACKAGE_BODY'', ''' || object_name
+       || ''', ''&&target_schema'') FROM DUAL' || CHR(59) END
        || CHR(10) || 'SPOOL OFF'
 FROM all_objects objects_to_export
 WHERE LOWER('&&object_scope') = 'code'
@@ -316,8 +330,13 @@ WHERE LOWER('&&object_scope') = 'code'
 ORDER BY object_name;
 
 SELECT 'SPOOL database/&&spool_schema/procedures/' || REPLACE(object_name, '$', '-S-') || '.sql'
-       || CHR(10) || 'SELECT DBMS_METADATA.GET_DDL(''PROCEDURE'', ''' || object_name
-       || ''', ''&&target_schema'') FROM DUAL' || CHR(59)
+       || CHR(10) || CASE WHEN EXISTS (
+            SELECT 1 FROM all_source long_line
+            WHERE long_line.owner = objects_to_export.owner AND long_line.name = objects_to_export.object_name
+              AND long_line.type = 'PROCEDURE' AND LENGTHB(long_line.text) = 4000
+          ) THEN '@scripts/backup_db_long_lines.sql PROCEDURE ' || object_name
+          ELSE 'SELECT DBMS_METADATA.GET_DDL(''PROCEDURE'', ''' || object_name
+       || ''', ''&&target_schema'') FROM DUAL' || CHR(59) END
        || CHR(10) || 'SPOOL OFF'
 FROM all_objects objects_to_export
 WHERE LOWER('&&object_scope') = 'code'
@@ -339,8 +358,13 @@ WHERE LOWER('&&object_scope') = 'code'
 ORDER BY object_name;
 
 SELECT 'SPOOL database/&&spool_schema/functions/' || REPLACE(object_name, '$', '-S-') || '.sql'
-       || CHR(10) || 'SELECT DBMS_METADATA.GET_DDL(''FUNCTION'', ''' || object_name
-       || ''', ''&&target_schema'') FROM DUAL' || CHR(59)
+       || CHR(10) || CASE WHEN EXISTS (
+            SELECT 1 FROM all_source long_line
+            WHERE long_line.owner = objects_to_export.owner AND long_line.name = objects_to_export.object_name
+              AND long_line.type = 'FUNCTION' AND LENGTHB(long_line.text) = 4000
+          ) THEN '@scripts/backup_db_long_lines.sql FUNCTION ' || object_name
+          ELSE 'SELECT DBMS_METADATA.GET_DDL(''FUNCTION'', ''' || object_name
+       || ''', ''&&target_schema'') FROM DUAL' || CHR(59) END
        || CHR(10) || 'SPOOL OFF'
 FROM all_objects objects_to_export
 WHERE LOWER('&&object_scope') = 'code'
@@ -665,6 +689,55 @@ FROM (
 WHERE object_scope = LOWER('&&object_scope')
 ORDER BY object_type;
 SPOOL OFF
+
+-- ASHARIF 2026-12-24: name the objects this copy leaves out, so that nobody takes the mirror for the whole schema.
+-- An index that a constraint or materialized view brings with it, and generated types, are not project objects.
+SELECT 'NOTE: not in this copy, ' || object_type || ' (' || COUNT(*) || '): '
+       || LISTAGG(object_name, ', ' ON OVERFLOW TRUNCATE '...' WITH COUNT) WITHIN GROUP (ORDER BY object_name)
+FROM (
+  SELECT o.object_type, o.object_name
+  FROM all_objects o
+  WHERE o.owner = UPPER('&&target_schema')
+    AND (
+      (LOWER('&&object_scope') = 'code' AND o.object_type IN ('TYPE', 'TYPE BODY'))
+      OR (LOWER('&&object_scope') = 'tables' AND o.object_type IN ('MATERIALIZED VIEW'))
+    )
+    AND o.generated = 'N'
+    AND o.object_name NOT LIKE 'BIN$%'
+    AND o.object_name NOT LIKE 'SYS\_PLSQL\_%' ESCAPE '\'
+    AND o.object_name NOT LIKE 'SYSTP%=='
+  UNION ALL
+  SELECT 'INDEX', i.index_name
+  FROM all_indexes i
+  WHERE LOWER('&&object_scope') = 'tables'
+    AND i.owner = UPPER('&&target_schema')
+    AND i.index_type NOT IN ('LOB', 'IOT - TOP')
+    AND i.index_name NOT LIKE 'BIN$%'
+    AND NOT EXISTS (
+      SELECT 1 FROM all_objects g
+      WHERE g.owner = i.owner AND g.object_name = i.index_name AND g.object_type = 'INDEX' AND g.generated = 'Y'
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM all_constraints c
+      WHERE c.owner = i.table_owner AND c.table_name = i.table_name AND c.index_name = i.index_name
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM all_mviews m
+      WHERE m.owner = i.table_owner AND m.container_name = i.table_name AND i.index_name LIKE 'I\_SNAP$\_%' ESCAPE '\'
+    )
+)
+WHERE '&&object_prefixes' IN ('*', '%')
+   OR EXISTS (
+     SELECT 1
+     FROM (
+       SELECT REGEXP_SUBSTR('&&object_prefixes', '[^,]+', 1, LEVEL) object_prefix
+       FROM dual
+       CONNECT BY LEVEL <= REGEXP_COUNT('&&object_prefixes', ',') + 1
+     ) configured_prefixes
+     WHERE INSTR(object_name, configured_prefixes.object_prefix) = 1
+   )
+GROUP BY object_type
+ORDER BY object_type;
 
 SET DEFINE OFF
 EXIT SUCCESS ROLLBACK

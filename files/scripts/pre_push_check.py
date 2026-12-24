@@ -159,6 +159,21 @@ def test_modules_to_run(paths: Sequence[str], root: Path = ROOT) -> list[str]:
     return sorted({*changed_test_files(paths, root), *contract})
 
 
+def cannot_run_reason(path: str, root: Path = ROOT) -> str | None:
+    """Why unittest cannot run this test module: a shared helper that is gone, or no unittest class at all.
+
+    The post-clone cleanup removes the template's tests and their helpers. A later upgrade can bring a new template
+    test that imports such a helper, and a project may write its own tests for another runner.
+    """
+    text = (root / path).read_text(encoding="utf-8", errors="replace")
+    for name in re.findall(r"(?m)^(?:import|from)[ \t]+(_[A-Za-z]\w*)", text):
+        if name != "__future__" and not (root / "tests" / f"{name}.py").is_file() and not (root / f"{name}.py").is_file():
+            return f"it needs tests/{name}.py, which this project removed; remove the test as well, or restore the helper"
+    if "unittest" not in text:
+        return "it holds no unittest class; run it with the project's own test runner"
+    return None
+
+
 def is_template_checkout(root: Path = ROOT) -> bool:
     """A template carries .core-stamp.json. A downstream project has .template-lock.json, even if it inherited the stamp."""
     return (root / ".core-stamp.json").is_file() and not (root / ".template-lock.json").exists()
@@ -285,6 +300,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         results.append(("Untracked files", untracked_step(untracked)))
     changed_tests = set(changed_test_files(paths, ROOT))
     for test in test_modules_to_run(paths, ROOT):
+        reason = cannot_run_reason(test, ROOT) if (ROOT / ".template-lock.json").exists() else None
+        if reason:
+            print(f"note: {test} was not run: {reason}", flush=True)
+            continue
         label = f"Changed test {test}" if test in changed_tests else f"Contract test {test}"
         results.append((label, step(label, [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", Path(test).name, "-v"])))
     # A template carries the shared core files with a stamp. Editing one of them in the template fails here:

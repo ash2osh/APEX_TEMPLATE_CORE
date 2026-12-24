@@ -534,6 +534,16 @@ class ReleaseBundleTests(unittest.TestCase):
         diffs = list((self.root / "scratch" / "release-diffs").glob("*.diff"))
         self.assertEqual(len(diffs), 1)
         self.assertIn("--- live:staging/APP_CODE.ORDERS_PKG", diffs[0].read_text(encoding="utf-8"))
+        self.assertNotIn("release adopt", out)
+
+        # The environment where the edit was made already holds the new version: say so and name the way to record it.
+        code_file = bundle / "02-code" / "orders_pkg_package_body.sql"
+        code_file.write_text("CREATE OR REPLACE " + TARGET_PKG_SOURCE + "/\n", encoding="utf-8", newline="\n")
+        code, out, _ = self._run_cli(["check", "chk-rel", "--env", "staging"])
+        self.assertEqual(code, 1)
+        self.assertIn("staging already holds this bundle's version", out)
+        self.assertIn("scripts/team.sh release adopt chk-rel --env staging", out)
+        code_file.write_text("CREATE OR REPLACE " + DEV_PKG_SOURCE + "/\n", encoding="utf-8", newline="\n")
 
         # Matching baseSha256 passes
         manifest["code"][0]["baseSha256"] = release.compute_source_sha256(TARGET_PKG_SOURCE)
@@ -2714,6 +2724,28 @@ class ReleaseBundleTests(unittest.TestCase):
         with self.assertRaisesRegex(release.ReleaseError, "'draft', 'staged' or 'deployed'"):
             release._load_and_validate_manifest(bundle, "status-rel", manifest_override=manifest)
 
+    def test_collect_takes_every_object_it_is_given(self) -> None:
+        # Seen live 2026-12-24: seven --object options, one file, exit 0: only the last one was collected.
+        state = self._read_state()
+        state["envs"]["dev"]["objects"].update({
+            "FUNCTION:F_ONE": {"source": "FUNCTION F_ONE RETURN NUMBER IS BEGIN RETURN 1; END;\n"},
+            "FUNCTION:F_TWO": {"source": "FUNCTION F_TWO RETURN NUMBER IS BEGIN RETURN 2; END;\n"},
+        })
+        self._write_state(state)
+        self.assertEqual(self._run_cli(["new", "many-rel", *NEW_ARGS])[0], 0)
+        many = ["collect", "many-rel", "--schema", "APP_CODE", "--mode", "new", "--object", "FUNCTION:F_ONE", "--object", "FUNCTION:F_TWO"]
+        code, _, err = self._run_cli([*many, "--file", "one.sql"])
+        self.assertEqual(code, 2)
+        self.assertIn("--file names one file; leave it out for more than one --object", err)
+        code, _, err = self._run_cli([*many, "--object", "NONSENSE"])
+        self.assertEqual(code, 2, "a wrong name is refused before the first object is written")
+        self.assertEqual(list((self.root / "releases" / "many-rel" / "02-code").glob("*.sql")), [])
+        code, out, err = self._run_cli(many)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.count("Collected APP_CODE."), 2)
+        manifest = json.loads((self.root / "releases" / "many-rel" / "release.json").read_text(encoding="utf-8"))
+        self.assertEqual([entry["objectName"] for entry in manifest["code"]], ["F_ONE", "F_TWO"])
+
     def test_collect_on_staged_returns_to_draft_and_drops_staged_fields(self) -> None:
         bundle = self._make_state_bundle("collect-staged-rel")
         manifest = json.loads((bundle / "release.json").read_text(encoding="utf-8"))
@@ -3478,7 +3510,7 @@ class ReleaseBundleTests(unittest.TestCase):
                 ])
                 self.assertEqual(code, 1, err)
                 self.assertIn("execution plan", err)
-                self.assertIn("re-run staging", err)
+                self.assertIn("run it on staging once more", err)
 
     def test_prod_no_staging_proof_records_override(self) -> None:
         self._git_init()
@@ -3650,6 +3682,24 @@ class ReleaseBundleTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(_synthetic_report(slug, "staging", **fields), encoding="utf-8", newline="\n")
         return path
+
+    def test_adopt_accepts_a_branch_or_head_as_the_commit(self) -> None:
+        self._git_init()
+        self._make_state_bundle("adopt-head-rel")
+        self._git_commit_all("bundle")
+        self._adopt_code_object()
+        report = self._write_report("adopt-head-rel")
+        for rev in ("HEAD", "HEAD~0"):
+            with self.subTest(rev=rev):
+                code, _, err = self._run_cli(
+                    ["adopt", "adopt-head-rel", "--env", "staging", "--report", str(report), "--commit", rev, "--replace"])
+                self.assertEqual(code, 0, err)
+                self.assertNotIn("is not a commit", err)
+        for rev in ("no-such-branch", "--all", "$(id)"):
+            with self.subTest(rev=rev):
+                code, _, err = self._run_cli(["adopt", "adopt-head-rel", "--env", "staging", f"--commit={rev}", "--replace"])
+                self.assertEqual(code, 1)
+                self.assertIn(f"--commit {rev} is not a commit in this repository", err)
 
     def test_adopt_records_matching_code_only_without_report(self) -> None:
         bundle = self._make_state_bundle("adopt-code-rel")
@@ -4096,6 +4146,277 @@ class ReleaseBundleTests(unittest.TestCase):
         _, out = self._adopt_drop_bundle("adopt-recreate-rel", recreate, live_trigger=False)
         self.assertIn("not proven: 01-ddl/001-add-col.sql (object missing on staging: APP_CODE.TRG_X)", out)
         self.assertNotIn("01-ddl/001-add-col.sql", self._adopt_state("adopt-recreate-rel")["steps"])
+
+
+    # ---- 2026-12-24, end-to-end run: what a run breaks outside its own steps, and reruns after a refused run ----
+
+    _OTHER_SCHEMA_ENV = {
+        "STAGING_SCHEMA": "APP_CODE,APP_DATA",
+        "STAGING_SQLCL_CONNECTION": "stage_conn,stage_data",
+        "STAGING_EXPECTED_USER": "APP_LOGIN,APP_DATA",
+        "CODE_SCHEMA": "APP_CODE,APP_DATA",
+        "CODE_PREFIXES": "APP_,APP_",
+        "CODE_SQLCL_CONNECTION": "dev_conn,dev_conn",
+        "CODE_EXPECTED_USER": "APP_CODE,APP_DATA",
+    }
+
+    def _other_schema(self, **fields: object) -> dict[str, str]:
+        """Staging also lists APP_DATA, a schema the test bundles have no step for."""
+        state = self._read_state()
+        state["connMap"]["stage_data"] = "stage_data"
+        state["envs"]["stage_data"] = {
+            "identity": {**state["envs"]["staging"]["identity"], "session_user": "APP_DATA", "current_schema": "APP_DATA"},
+            "objects": {}, "beforeInvalids": [], "afterInvalids": [], "codeErrors": [], **fields,
+        }
+        self._write_state(state)
+        return {**BASE_ENV, **self._OTHER_SCHEMA_ENV}
+
+    def _stage_in(self, slug: str, environ: dict[str, str], *extra: str) -> tuple[int, str, str]:
+        return self._run_cli(["run", slug, "--env", "staging", "--confirm-target", "STAGEDB_UNQ", *extra], environ=environ)
+
+    def test_run_refuses_what_it_breaks_in_a_schema_it_has_no_step_for(self) -> None:
+        environ = self._other_schema(afterInvalids=[{"objectType": "VIEW", "objectName": "ORDERS_REPORT_V"}])
+        bundle = self._make_state_bundle("other-schema-rel")
+        for listed in (["APP_CODE"], ["APP_CODE", "APP_DATA"]):
+            with self.subTest(schemas=listed):
+                manifest = json.loads((bundle / "release.json").read_text(encoding="utf-8"))
+                (bundle / "release.json").write_text(json.dumps({**manifest, "schemas": listed}), encoding="utf-8")
+                code, out, err = self._stage_in("other-schema-rel", environ)
+                self.assertEqual(code, 1, out)
+                self.assertIn("New invalid objects appeared in APP_DATA: VIEW ORDERS_REPORT_V", err)
+                self.assertIn("no step for APP_DATA", err)
+                self.assertFalse((bundle / "state" / "staging.json").exists())
+
+    def test_run_recompiles_what_it_made_stale_in_a_schema_it_has_no_step_for(self) -> None:
+        environ = self._other_schema(
+            beforeInvalids=[{"objectType": "VIEW", "objectName": "OLD_V"}],
+            afterInvalids=[{"objectType": "VIEW", "objectName": "OLD_V"}, {"objectType": "VIEW", "objectName": "ORDERS_REPORT_V"}],
+            recompileFixes=["ORDERS_REPORT_V"],
+        )
+        bundle = self._make_state_bundle("other-stale-rel")
+        code, out, err = self._stage_in("other-stale-rel", environ)
+        self.assertEqual(code, 0, err)
+        self.assertIn("APP_DATA: no new invalid objects (this bundle has no step for it)", out)
+        recompiled = [c for c in self._read_state()["calls"] if c["driverName"] == "release-recompile.sql"]
+        self.assertEqual([c["conn"] for c in recompiled], ["stage_data"])
+        self.assertNotIn("OLD_V", recompiled[0]["driver"])
+        # The record still names only the schemas this bundle writes to.
+        state = json.loads((bundle / "state" / "staging.json").read_text(encoding="utf-8"))
+        self.assertEqual(list(state["lastRun"]["identities"]), ["APP_CODE"])
+
+    def test_a_schema_that_cannot_be_read_is_named_and_does_not_stop_the_run(self) -> None:
+        environ = {**self._other_schema(), "STAGING_EXPECTED_USER": "APP_LOGIN,OTHER_USER"}
+        self._make_state_bundle("other-closed-rel")
+        code, out, err = self._stage_in("other-closed-rel", environ)
+        self.assertEqual(code, 0, err)
+        self.assertIn("NOTE: APP_DATA is not checked for objects this run may break", out)
+
+    def test_rerun_after_a_refused_run_still_refuses_the_object_it_broke(self) -> None:
+        # Seen live: the first run made a view INVALID and was refused, the same command again reported success.
+        bundle = self._make_state_bundle("rerun-rel")
+        broken = [{"objectType": "VIEW", "objectName": "ORDERS_V"}]
+        state = self._read_state()
+        state["envs"]["staging"].update(beforeInvalids=[], afterInvalids=broken)
+        self._write_state(state)
+        self.assertEqual(self._stage("rerun-rel")[0], 1)
+        state = self._read_state()
+        state["envs"]["staging"]["beforeInvalids"] = broken
+        self._write_state(state)
+        code, out, err = self._stage("rerun-rel")
+        self.assertEqual(code, 1, out)
+        self.assertIn("New invalid objects appeared in APP_CODE: VIEW ORDERS_V", err)
+        self.assertIn("releases/rerun-rel/state/staging.partial.json", err)
+        self.assertFalse((bundle / "state" / "staging.json").exists())
+        # Once the object compiles again, the same command passes and removes the record.
+        state = self._read_state()
+        state["envs"]["staging"]["recompileFixes"] = ["ORDERS_V"]
+        self._write_state(state)
+        code, _, err = self._stage("rerun-rel")
+        self.assertEqual(code, 0, err)
+        self.assertFalse((bundle / "state" / "staging.partial.json").exists())
+
+    def test_production_rerun_also_compares_with_the_state_before_the_failed_run(self) -> None:
+        self._git_init()
+        self._make_state_bundle("prod-rerun-rel")
+        self._git_commit_all("bundle")
+        broken = [{"objectType": "VIEW", "objectName": "ORDERS_V"}]
+        state = self._read_state()
+        state["envs"]["prod"].update(beforeInvalids=[], afterInvalids=broken)
+        self._write_state(state)
+        run = ["run", "prod-rerun-rel", "--env", "prod", "--confirm-target", "PRODDB_UNQ", "--no-staging-proof"]
+        self.assertEqual(self._run_cli(run)[0], 1)
+        state = self._read_state()
+        state["envs"]["prod"]["beforeInvalids"] = broken
+        self._write_state(state)
+        code, _, err = self._run_cli(run)
+        self.assertEqual(code, 1)
+        self.assertIn("New invalid objects appeared in APP_CODE: VIEW ORDERS_V", err)
+        self.assertIn("scratch/release-failed/prod-rerun-rel-prod.json", err)
+        state = self._read_state()
+        state["envs"]["prod"]["afterInvalids"] = []
+        self._write_state(state)
+        self.assertEqual(self._run_cli(run)[0], 0)
+        self.assertFalse((self.root / "scratch" / "release-failed" / "prod-rerun-rel-prod.json").exists())
+
+    def test_a_skipped_code_step_that_is_invalid_refuses_the_run(self) -> None:
+        bundle = self._make_state_bundle("skipped-invalid-rel")
+        self.assertEqual(self._stage("skipped-invalid-rel")[0], 0)
+        self._add_ddl_step(bundle, "002-more.sql")
+        broken = [{"objectType": "PACKAGE BODY", "objectName": "ORDERS_PKG"}]
+        state = self._read_state()
+        state["envs"]["staging"].update(beforeInvalids=broken, afterInvalids=broken)
+        self._write_state(state)
+        code, _, err = self._stage("skipped-invalid-rel")
+        self.assertEqual(code, 1)
+        self.assertIn("PACKAGE BODY ORDERS_PKG (INVALID)", err)
+        # A body that is only stale is compiled, like any object this run made invalid.
+        state = self._read_state()
+        state["envs"]["staging"]["recompileFixes"] = ["ORDERS_PKG"]
+        self._write_state(state)
+        self.assertEqual(self._stage("skipped-invalid-rel")[0], 0)
+
+    def _add_ddl_step(self, bundle: Path, name: str, position: int | None = None) -> None:
+        (bundle / "01-ddl" / name).write_text("ALTER TABLE ORDERS ADD (MORE NUMBER);\n", encoding="utf-8", newline="\n")
+        manifest = json.loads((bundle / "release.json").read_text(encoding="utf-8"))
+        entry = {"schema": "APP_CODE", "file": f"01-ddl/{name}"}
+        manifest["ddl"].insert(len(manifest["ddl"]) if position is None else position, entry)
+        (bundle / "release.json").write_text(json.dumps(manifest), encoding="utf-8", newline="\n")
+
+    def _to_prod(self, slug: str) -> tuple[int, str, str]:
+        self._git_commit_all("staged")
+        return self._run_cli(["run", slug, "--env", "prod", "--confirm-target", "PRODDB_UNQ"])
+
+    def test_a_step_added_after_the_first_staging_run_reaches_production(self) -> None:
+        # Seen live: production asked for "--full", which fails on the CREATE TABLE that staging already has.
+        self._git_init()
+        bundle = self._make_state_bundle("grown-rel")
+        self.assertEqual(self._stage("grown-rel")[0], 0)
+        self._add_ddl_step(bundle, "002-more.sql")
+        self._reset_calls()
+        code, out, err = self._stage("grown-rel")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self._read_state()["appliedSteps"], ["01-ddl/002-more.sql"])
+        self.assertIn("NOTE: production runs 01-ddl/002-more.sql before", out)
+        code, _, err = self._to_prod("grown-rel")
+        self.assertEqual(code, 0, err)
+
+    def test_a_step_added_between_staged_steps_needs_its_place_at_the_end(self) -> None:
+        self._git_init()
+        bundle = self._make_state_bundle("inserted-rel")
+        self.assertEqual(self._stage("inserted-rel")[0], 0)
+        self._add_ddl_step(bundle, "000-first.sql", position=0)
+        self.assertEqual(self._stage("inserted-rel")[0], 0)
+        self._git_commit_all("staged")
+        code, out, _ = self._run_cli(["check", "inserted-rel", "--env", "prod"])
+        self.assertIn("WARNING: release run would refuse now: bundle differs from what staging received: execution plan changed", out)
+        code, _, err = self._to_prod_again("inserted-rel")
+        self.assertEqual(code, 1)
+        self.assertIn("new steps go at the end of their list", err)
+        # Moving the step to the end is enough; staging has nothing left to apply.
+        manifest = json.loads((bundle / "release.json").read_text(encoding="utf-8"))
+        manifest["ddl"].reverse()
+        (bundle / "release.json").write_text(json.dumps(manifest), encoding="utf-8", newline="\n")
+        self.assertEqual(self._stage("inserted-rel")[0], 0)
+        code, _, err = self._to_prod("inserted-rel")
+        self.assertEqual(code, 0, err)
+
+    def _to_prod_again(self, slug: str) -> tuple[int, str, str]:
+        return self._run_cli(["run", slug, "--env", "prod", "--confirm-target", "PRODDB_UNQ"])
+
+    def test_a_staging_record_without_a_step_order_is_completed_by_one_more_staging_run(self) -> None:
+        # Records written before the step order existed, and records written by adopt.
+        self._git_init()
+        bundle = self._make_state_bundle("older-record-rel")
+        self.assertEqual(self._stage("older-record-rel")[0], 0)
+        state_path = bundle / "state" / "staging.json"
+        record = json.loads(state_path.read_text(encoding="utf-8"))
+        del record["executionPlan"]
+        state_path.write_text(json.dumps(record), encoding="utf-8", newline="\n")
+        self.assertIn("older-record-rel [staged (stale: step order not recorded on staging)]", self._run_cli(["list"])[1])
+        code, _, err = self._to_prod("older-record-rel")
+        self.assertEqual(code, 1)
+        self.assertIn("run it on staging once more", err)
+        self.assertNotIn("--full", err)
+        self._reset_calls()
+        code, out, err = self._stage("older-record-rel")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self._read_state()["appliedSteps"], [])
+        self.assertIn("NOTE: the older staging record has no step order", out)
+        code, _, err = self._to_prod("older-record-rel")
+        self.assertEqual(code, 0, err)
+
+    def test_prod_refusal_names_a_missing_staging_record(self) -> None:
+        self._git_init()
+        bundle = self._make_state_bundle("lost-record-rel")
+        self.assertEqual(self._stage("lost-record-rel")[0], 0)
+        (bundle / "state" / "staging.json").unlink()
+        code, _, err = self._to_prod("lost-record-rel")
+        self.assertEqual(code, 1)
+        self.assertIn("releases/lost-record-rel/state/staging.json is missing", err)
+        self.assertNotIn("is not staged (status 'staged')", err)
+
+
+    def test_view_that_ends_in_a_line_comment_gets_its_semicolon_on_a_new_line(self) -> None:
+        # DBMS_METADATA puts the terminator right behind the text: "-- last;" is all comment, and SQLcl waits for more.
+        head = 'CREATE OR REPLACE FORCE EDITIONABLE VIEW "APP_CODE"."V" ("A") AS\n  SELECT 1 a FROM dual'
+        for tail, expected in (
+            (" -- last;", " -- last\n;\n"),
+            (" -- last;;", " -- last;\n;\n"),
+            (" -- last\n;", " -- last\n;\n"),
+            (" -- it's; /* no */;", " -- it's; /* no */\n;\n"),
+            (" /* last */;", " /* last */;\n"),
+            (" WHERE 'a--b' = 'c';", " WHERE 'a--b' = 'c';\n"),
+            (" WHERE x = q'[--]';", " WHERE x = q'[--]';\n"),
+        ):
+            with self.subTest(tail=tail):
+                text = release._format_collected_sql("VIEW", "V", "APP_CODE", {"ddl": head + tail})
+                self.assertTrue(text.endswith("FROM dual" + expected), text)
+
+    def test_source_rows_are_joined_as_bytes_in_the_fetch_and_in_the_patch_guard(self) -> None:
+        # ALL_SOURCE cuts a long line at 4,000 bytes, also inside a character; joined as text both halves become U+FFFD.
+        target = release.Target("staging", "stage_conn", "APP_LOGIN", "APP_CODE", "staging")
+        step = release.BundleStep(
+            section="code", schema="APP_CODE", rel_file="02-code/p.sql", path=self.root / "p.sql",
+            object_type="FUNCTION", object_name="F", mode="patch", base_sha256="0" * 64,
+        )
+        for label, sql in (
+            ("fetch", release._render_fetch_objects_driver(target, [("FUNCTION", "F")])),
+            ("guard", "\n".join(release._patch_base_guard_lines(target, step, "FUNCTION F RETURN NUMBER IS BEGIN RETURN 1; END;\n"))),
+        ):
+            with self.subTest(driver=label):
+                self.assertNotIn("TO_CLOB(r.text)", sql)
+                self.assertIn("UTL_RAW.CAST_TO_RAW(r.text)", sql)
+                self.assertIn("DBMS_LOB.CONVERTTOCLOB(", sql)
+
+    def test_backup_before_a_run_keeps_long_lines_and_view_comments_restorable(self) -> None:
+        source = "FUNCTION LONG_F RETURN VARCHAR2 IS BEGIN RETURN 'مرحبا'; END;\n"
+        damaged = "CREATE OR REPLACE EDITIONABLE FUNCTION LONG_F RETURN VARCHAR2 IS BEGIN RETURN 'مر\ufffd\ufffdبا'; END;\n/\n"
+        view = "CREATE OR REPLACE FORCE VIEW LAST_V AS SELECT 1 AS ID FROM DUAL -- last;"
+        state = self._read_state()
+        state["envs"]["staging"]["objects"]["FUNCTION:LONG_F"] = {"source": source, "ddl": damaged}
+        state["envs"]["staging"]["objects"]["VIEW:LAST_V"] = {"source": "", "ddl": view}
+        self._write_state(state)
+        self.assertEqual(self._run_cli(["new", "keep-rel", *NEW_ARGS])[0], 0)
+        bundle = self.root / "releases" / "keep-rel"
+        files = {
+            "001-long.sql": ("FUNCTION", "LONG_F", "CREATE OR REPLACE FUNCTION LONG_F RETURN VARCHAR2 IS BEGIN RETURN 'x'; END;\n/\n"),
+            "002-last.sql": ("VIEW", "LAST_V", "CREATE OR REPLACE VIEW LAST_V AS SELECT 2 AS ID FROM DUAL;\n"),
+        }
+        manifest = json.loads((bundle / "release.json").read_text(encoding="utf-8"))
+        manifest["schemas"] = ["APP_CODE"]
+        manifest["code"] = []
+        for name, (object_type, object_name, text) in files.items():
+            (bundle / "02-code" / name).write_text(text, encoding="utf-8", newline="\n")
+            manifest["code"].append({
+                "schema": "APP_CODE", "file": f"02-code/{name}", "objectType": object_type, "objectName": object_name, "mode": "replace",
+            })
+        (bundle / "release.json").write_text(json.dumps(manifest), encoding="utf-8", newline="\n")
+        code, _, err = self._stage("keep-rel")
+        self.assertEqual(code, 0, err)
+        saved = {path.name: path.read_text(encoding="utf-8") for path in (self.root / "scratch" / "backups").rglob("*.sql")}
+        self.assertIn("RETURN 'مرحبا'", saved["APP_CODE.FUNCTION.LONG_F.sql"])
+        self.assertNotIn("\ufffd", saved["APP_CODE.FUNCTION.LONG_F.sql"])
+        self.assertTrue(saved["APP_CODE.VIEW.LAST_V.sql"].endswith("-- last\n;\n"), saved["APP_CODE.VIEW.LAST_V.sql"])
 
 
 def _synthetic_report(slug: str, env: str, *, outcome: str = "SUCCEEDED", commit: str = "0" * 40,

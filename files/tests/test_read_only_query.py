@@ -12,7 +12,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fake_sqlcl import environment as fake_environment, install
+from scripts import read_only_query
 from scripts.db_targets import Target, TargetResolutionError
+from scripts.sqlcl_session import SqlclError, SqlclTimeout
 from scripts.read_only_query import (
     QueryError,
     build_driver,
@@ -63,6 +65,25 @@ class ReadOnlyQueryGateTests(unittest.TestCase):
         validate_query("SELECT SYS_CONTEXT('USERENV', 'CON_NAME') FROM DUAL")
         with self.assertRaisesRegex(QueryError, "approved USERENV"):
             validate_query("SELECT SYS_CONTEXT('USERENV','IP_ADDRESS') FROM DUAL")
+
+    def test_a_failed_query_names_the_oracle_error_but_never_a_data_value(self) -> None:
+        # Seen live 2026-12-24: a wrong column, a locked account and an unknown connection all read "within the limit".
+        run_dir = Path("run")
+        for output, expected in (
+            ('SQL Error: ORA-00904: "NOCOL": invalid identifier\nHelp: x', 'the query failed: ORA-00904: "NOCOL": invalid identifier'),
+            ("Error Message = ORA-28000: The account is locked; login denied.\n", "the query failed: ORA-28000: The account is locked; login denied."),
+            ("  Unknown connection e2e-no-such\n", "SQLcl has no saved connection named e2e-no-such"),
+            ("  Error Message = ORA-12541: Cannot connect. No listener at host h port 1. (CONNECTION_ID=gZ==)", "No listener at host h port 1."),
+            ("ORA-01722: unable to convert string value containing 'salary 900' to a number", "the query failed with ORA-01722 (its text"),
+            ("something else", "SQLcl did not complete; the query result is unknown and withheld"),
+        ):
+            with self.subTest(output=output):
+                text = read_only_query._failure_text(SqlclError("SQLcl exited with status 1", run_dir, output))
+                self.assertIn(expected, text)
+                self.assertNotIn("salary", text)
+                self.assertNotIn("CONNECTION_ID", text)
+        timeout = SqlclTimeout(run_dir, phase="preconditions", timeout_seconds=60, elapsed_seconds=60.1, output="ORA-00904: x")
+        self.assertIn("within the limit (60 s)", read_only_query._failure_text(timeout))
 
     def test_literal_markers_quotes_quoted_identifiers_and_comments_are_data(self) -> None:
         sql = (
@@ -465,6 +486,8 @@ class ReadOnlyQueryGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "query.sql"
             path.write_text("SELECT 1 FROM dual", encoding="utf-8")
+            self.assertEqual(read_query_input(sql=None, file=str(path)), "SELECT 1 FROM dual")
+            path.write_bytes(b"\xef\xbb\xbfSELECT 1 FROM dual")
             self.assertEqual(read_query_input(sql=None, file=str(path)), "SELECT 1 FROM dual")
             with self.assertRaises(QueryError):
                 read_query_input(sql="SELECT 1 FROM dual", file=str(path))

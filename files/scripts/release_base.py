@@ -160,6 +160,10 @@ class PreflightResult:
     # warnings never refuse; needs holds one {"need", "found"} for each entry tested on the target
     warnings: list[str] = field(default_factory=list)
     needs: list[dict[str, Any]] = field(default_factory=list)
+    # The record of a failed run that this run repeats without --resume (state/<env>.partial.json, or scratch/ for prod).
+    failed_record: dict[str, Any] | None = None
+    # Set when a run that asks for the staging proof would refuse; `check` prints it as a warning.
+    proof_refusal: str | None = None
 
 
 def _utc_now() -> str:

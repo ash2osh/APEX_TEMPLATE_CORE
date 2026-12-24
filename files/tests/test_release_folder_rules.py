@@ -9,6 +9,7 @@ import contextlib
 import io
 import os
 import unittest
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -196,13 +197,24 @@ class NeedsTests(_RulesCase):
     def test_dropping_any_object_type_without_needs_warns(self) -> None:
         self._bundle("rel-a", [so.PKG_A])
         for object_type in ("VIEW", "MATERIALIZED VIEW", "SEQUENCE", "PROCEDURE", "FUNCTION", "TRIGGER", "TYPE", "SYNONYM",
-                            "PUBLIC SYNONYM", "INDEX", "PACKAGE BODY"):
+                            "PUBLIC SYNONYM", "INDEX", "PACKAGE BODY", "CONTEXT", "DATABASE LINK", "PUBLIC DATABASE LINK",
+                            "LIBRARY", "INDEXTYPE", "OPERATOR", "JAVA SOURCE", "MLE MODULE", "MLE ENV", "PROPERTY GRAPH",
+                            "DOMAIN", "DIRECTORY", "USER", "ROLE", "CLUSTER", "DIMENSION", "TABLESPACE", "ASSERTION",
+                            "JSON RELATIONAL DUALITY VIEW", "VECTOR INDEX", "EDITION", "ANALYTIC VIEW", "HIERARCHY",
+                            "ATTRIBUTE DIMENSION", "PROFILE", "AUDIT POLICY", "MATERIALIZED VIEW LOG ON"):
             with self.subTest(object_type=object_type):
                 self._ddl("rel-a", {"001.sql": f"DROP {object_type} old_x;\n"})
                 code, out, err = self._run_cli(["check", "rel-a", "--env", "staging"])
                 self.assertEqual(code, 0, out + err)
                 self.assertIn('WARNING: 01-ddl/001.sql drops an object, but release.json has no "needs"', out)
-        for statement in ("ALTER TABLE t1 DROP COLUMN old_c;\n", "ALTER TABLE t1 DROP CONSTRAINT old_ck;\n"):
+        self._ddl("rel-a", {"001.sql": "ALTER TABLE t1 ADD (a NUMBER)\n/\nDROP DOMAIN old_d\n/\n"})
+        self.assertIn("drops an object", self._run_cli(["check", "rel-a", "--env", "staging"])[1])
+        for statement in (
+            "ALTER TABLE t1 DROP COLUMN old_c;\n", "ALTER TABLE t1 DROP CONSTRAINT old_ck;\n",
+            "ALTER TABLE t1 DROP CONSTRAINT old_ck DROP INDEX;\n", "ALTER TABLE t1\n  MODIFY (c DROP DOMAIN);\n",
+            "ALTER DIMENSION d1\n  DROP HIERARCHY h1;\n",
+            "BEGIN EXECUTE IMMEDIATE q'[ALTER TABLE t1 DROP PRIMARY KEY DROP INDEX]'; END;\n/\n",
+        ):
             with self.subTest(statement=statement):
                 self._ddl("rel-a", {"001.sql": statement})
                 self.assertNotIn("drops an object", self._run_cli(["check", "rel-a", "--env", "staging"])[1])
@@ -222,6 +234,13 @@ class NeedsTests(_RulesCase):
             ("DROP PACKAGE pay_pkg;\n", ROUTINE_NEED),
             ("DROP PACKAGE pay_pkg;\n", need("PACKAGE BODY", "PAY_PKG")),
             ("DROP VIEW v_orders;\n", need("VIEW", "V_ORDERS")),
+            ('DROP TABLE "ORDERS";\n', OBJECT_NEED),
+            ("RENAME orders TO orders_old;\n", OBJECT_NEED),
+            ("RENAME orders TO orders_old;\n", COLUMN_NEED),
+            ("BEGIN EXECUTE IMMEDIATE 'RENAME orders TO orders_old'; END;\n/\n", OBJECT_NEED),
+            ("RENAME order_seq TO order_seq_old;\n", need("SEQUENCE", "ORDER_SEQ")),
+            ("ALTER INDEX orders_i RENAME TO orders_i2;\n", need("INDEX", "ORDERS_I")),
+            ("ALTER TRIGGER app_code.orders_t RENAME TO orders_t2;\n", need("TRIGGER", "ORDERS_T")),
         )
         self._bundle("rel-a", [so.PKG_A])
         for statement, entry in cases:
@@ -238,11 +257,17 @@ class NeedsTests(_RulesCase):
         self._ddl("rel-a", {"001-drop.sql": (
             "DROP TABLE orders_old;\nDROP PACKAGE BODY pay_pkg;\nDROP TABLE other.orders;\n"
             "ALTER TABLE orders DROP COLUMN note;\nALTER TABLE orders DROP CONSTRAINT payment_method;\n"
+            # A quoted name in lower case is another object.
+            'DROP TABLE "orders";\nDROP PACKAGE "pay_pkg";\nALTER TABLE orders DROP COLUMN "payment_method";\n'
+            'CREATE TABLE "Orders" (payment_method NUMBER);\nALTER TABLE orders ADD ("payment_method" NUMBER);\n'
+            "ALTER TABLE orders RENAME CONSTRAINT orders TO orders_ck;\nALTER INDEX orders REBUILD;\n"
+            "INSERT INTO notes VALUES ('Rename orders to invoices');\n"
         )})
         self._set("rel-a", schemas=["APP_CODE"])
         self._env_state("staging", needsPresent=ALL_PRESENT)
         out = self._run_cli(["check", "rel-a", "--env", "staging"])[1]
         self.assertNotIn("this bundle drops itself", out)
+        self.assertNotIn("this bundle installs itself", out)
 
     def test_invalid_needs_are_refused(self) -> None:
         self._bundle("rel-a", [so.PKG_A])
@@ -599,6 +624,44 @@ class BrokenFolderTests(_RulesCase):
                 self.assertEqual(rows["rel-bad"]["effectiveStatus"], "unknown")
                 self.assertIn(reason, rows["rel-bad"]["unreadable"])
                 self.assertIsNone(rows["rel-good"]["unreadable"])
+
+    def test_list_names_a_folder_with_a_file_that_is_not_utf8_or_without_release_json(self) -> None:
+        # Seen live 2026-12-24: one Windows-1256 file ended `release list` with a traceback.
+        self._bundle("rel-good", [so.PKG_A])
+        self._bundle("rel-odd", [so.PKG_B])
+        (self.root / "releases" / "rel-empty" / "01-ddl").mkdir(parents=True)
+        (self.root / "releases" / ".cache").mkdir()
+        step = next((self.root / "releases" / "rel-odd" / "02-code").glob("*.sql"))
+        step.write_bytes(b"-- first\n-- \xd8\xc8\n" + step.read_bytes())
+        code, out, err = self._run_cli(["list"])
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("1- rel-good [draft]", out)
+        self.assertIn(f"cannot read 02-code/{step.name} as UTF-8: line 2 holds byte 0xd8; save the file as UTF-8 without BOM", out)
+        self.assertIn("- rel-empty: release.json is missing", out)
+        self.assertNotIn(".cache", out)
+        rows = {row["slug"]: row for row in self._json(["list"])["draft"]}
+        self.assertIn("as UTF-8", rows["rel-odd"]["problem"])
+        self.assertIsNone(rows["rel-good"]["problem"])
+        code, _, err = self._run_cli(["check", "rel-odd", "--env", "staging"])
+        self.assertEqual(code, 1)
+        self.assertIn("line 2 holds byte 0xd8", err)
+
+    def test_a_sql_file_with_a_byte_order_mark_is_named(self) -> None:
+        self._bundle("rel-bom", [so.PKG_A])
+        folder = self.root / "releases" / "rel-bom"
+        (folder / "01-ddl" / "001.sql").write_bytes(b"\xef\xbb\xbfCREATE TABLE T1 (ID NUMBER);\n")
+        self._set("rel-bom", ddl=[{"schema": "APP_CODE", "file": "01-ddl/001.sql"}])
+        code, _, err = self._run_cli(["check", "rel-bom", "--env", "staging"])
+        self.assertEqual(code, 1)
+        self.assertIn("01-ddl/001.sql starts with a byte order mark (BOM); save the file as UTF-8 without BOM", err)
+
+    def test_a_folder_that_cannot_be_written_is_an_error_line_not_a_traceback(self) -> None:
+        self._bundle("rel-good", [so.PKG_A])
+        with mock.patch.object(Path, "mkdir", side_effect=PermissionError(13, "Permission denied", str(self.root / "releases" / "rel-x"))):
+            code, _, err = self._run_cli(["new", "rel-x", "--feature", "x", "--environments", "dev", "--developer-chose-new"])
+        self.assertEqual(code, 1)
+        self.assertIn("release refused: ", err)
+        self.assertIn("Permission denied", err)
 
     def test_list_survives_wrong_types_in_a_field(self) -> None:
         self._bundle("rel-good", [so.PKG_A])

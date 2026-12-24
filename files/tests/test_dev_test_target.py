@@ -573,8 +573,8 @@ class TestDevTestTarget(unittest.TestCase):
             results = [
                 {
                     "id": check.id,
-                    "passed": "DBMS_DB_VERSION.VERSION" not in check.sql,
-                    "value": 0 if "DBMS_DB_VERSION.VERSION" in check.sql else 1,
+                    "passed": "PRODUCT_COMPONENT_VERSION" not in check.sql,
+                    "value": 0 if "PRODUCT_COMPONENT_VERSION" in check.sql else 1,
                 }
                 for check in checks
             ]

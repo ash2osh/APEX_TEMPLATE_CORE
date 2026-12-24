@@ -721,10 +721,9 @@ def _check_bundle_contents(
                 raise ReleaseError(f"missing commit-pinned content for {step.rel_file}")
             sql_text = step_texts[step.rel_file]
         else:
-            try:
-                sql_text = step.path.read_text(encoding="utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
-                raise ReleaseError(f"cannot read {step.rel_file} as UTF-8: {exc}") from exc
+            sql_text = _step_text(step, None)
+        if sql_text.startswith("\ufeff"):
+            raise ReleaseError(f"{step.rel_file} starts with a byte order mark (BOM); save the file as UTF-8 without BOM")
         if PLSQL_CODE_TYPE_ANY_RE.search(sql_text):
             raise ReleaseError(
                 f"{step.rel_file} contains ALTER SESSION SET PLSQL_CODE_TYPE = INTERPRETED; "
@@ -758,4 +757,19 @@ def _step_text(step: BundleStep, step_texts: Mapping[str, str] | None) -> str:
         if step.rel_file not in step_texts:
             raise ReleaseError(f"missing commit-pinned content for {step.rel_file}")
         return step_texts[step.rel_file]
-    return step.path.read_text(encoding="utf-8")
+    try:
+        return step.path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        # The decoder of read_text counts from the start of a chunk, so look for the byte in the whole file.
+        raw = step.path.read_bytes()
+        try:
+            raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            line = raw.count(b"\n", 0, exc.start) + 1
+            raise ReleaseError(
+                f"cannot read {step.rel_file} as UTF-8: line {line} holds byte 0x{raw[exc.start]:02x}; "
+                "save the file as UTF-8 without BOM"
+            ) from None
+        raise
+    except OSError as exc:
+        raise ReleaseError(f"cannot read {step.rel_file}: {exc}") from exc

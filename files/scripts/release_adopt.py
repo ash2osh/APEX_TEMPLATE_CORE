@@ -232,6 +232,11 @@ def cmd_adopt(
     head = _git_head_sha(repo_root)
     requested = commit_arg or (report or {}).get("commit") or ""
     commit: str | None = None
+    if commit_arg is not None and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/~^@{}-]*", commit_arg):
+        # A branch, a tag or HEAD~1 is as good as the hash it stands for; the record keeps the hash.
+        found = _git_run(repo_root, "rev-parse", "--verify", "--quiet", f"{commit_arg}^{{commit}}")
+        commit_arg = found.stdout.decode("utf-8", "replace").strip() or commit_arg
+        requested = commit_arg
     if commit_arg is not None and _git_commit_or_none(repo_root, commit_arg) is None:
         raise ReleaseError(f"--commit {commit_arg} is not a commit in this repository")
     if report is not None or commit_arg is not None:

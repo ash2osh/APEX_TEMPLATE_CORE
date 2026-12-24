@@ -144,6 +144,10 @@ def _is_closed_draft(name: str, loaded: Mapping[str, tuple[dict[str, Any], list[
     return name in loaded and loaded[name][0].get("status") != "deployed" and _bundle_is_closed(*loaded[name])
 
 
+def _applied_nothing(record: Mapping[str, Any]) -> bool:
+    return not record.get("steps") and not record.get("apps") and (record.get("lastRun") or {}).get("applied") == 0
+
+
 def _comes_after(name: str, target: str, loaded: Mapping[str, tuple[dict[str, Any], list[BundleStep]]]) -> bool:
     """Whether `name` waits for `target`, directly or through other bundles."""
     todo, seen = [name], {name}
@@ -540,7 +544,8 @@ def _bundle_gate(
         except StateError as exc:
             gate.failures.append(f"{dep} must run on {env} before {slug} (after in release.json); {exc}")
             continue
-        if recorded is not None:
+        # The record of a closed bundle that applied nothing says nothing about the bundle that replaced it.
+        if recorded is not None and not (_is_closed_draft(dep, loaded) and _applied_nothing(recorded)):
             continue
         waits, why = [dep], "after in release.json"
         if _is_closed_draft(dep, loaded):
@@ -779,7 +784,10 @@ def cmd_order(repo_root: Path, *, env: str | None, write: bool, fmt: str) -> int
 
 def _status_label(effective: str, mismatches: Sequence[str], total: int, has_staging: bool) -> str:
     if effective == "stale":
-        return f"staged (stale: {len(mismatches)} changed)"
+        orders = {"missing execution plan": "step order not recorded on staging", "execution plan changed": "step order changed"}
+        reasons = [orders[item] for item in mismatches if item in orders]
+        changed = len(mismatches) - len(reasons)
+        return f"staged (stale: {', '.join([f'{changed} changed'] * bool(changed) + reasons)})"
     if effective == "draft" and has_staging and mismatches:
         return f"draft: {len(mismatches)} of {total} steps not on staging"
     return effective

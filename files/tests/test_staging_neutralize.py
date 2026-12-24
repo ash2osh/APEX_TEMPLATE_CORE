@@ -34,8 +34,8 @@ APPLY_OUTPUT = "\n".join([
     "NEUTRALIZE|APEX|APEX_240200",
     "NEUTRALIZE|UNDO|JOB|RUNERP|PAY_SADAD",
     "NEUTRALIZE|UNDO|AUTOMATION|130|CUST_MAIL|Muqeem's WS",
-    "NEUTRALIZE|UNDO|ACE|RUNERP|smtp.example.com|25|25|CONNECT",
-    "NEUTRALIZE|UNDO|ACE|APEX_240200|api.example.com||443|HTTP",
+    "NEUTRALIZE|UNDO|ACE|RUNERP|smtp.example.com|25|25|CONNECT||",
+    "NEUTRALIZE|UNDO|ACE|APEX_240200|api.example.com||443|HTTP||",
     "NEUTRALIZE|SUMMARY|4|0",
     "",
 ])
@@ -47,8 +47,8 @@ PLAN_OUTPUT = "\n".join([
     "NEUTRALIZE|ROW|JOB|RUNERP|Nightly Mail|SCHEDULED",
     "NEUTRALIZE|ROW|RUNNING|RUNERP|PAY_SADAD|77",
     "NEUTRALIZE|ROW|AUTOMATION|130|CUST_MAIL|Muqeem's WS|ACTIVE",
-    "NEUTRALIZE|ROW|ACE|RUNERP|smtp.example.com|25|25|CONNECT",
-    "NEUTRALIZE|ROW|ACE|APEX_240200|api.example.com||443|HTTP",
+    "NEUTRALIZE|ROW|ACE|RUNERP|smtp.example.com|25|25|CONNECT||",
+    "NEUTRALIZE|ROW|ACE|APEX_240200|api.example.com||443|HTTP||",
     "NEUTRALIZE|END",
     "",
 ])
@@ -345,6 +345,62 @@ class StagingNeutralizeTests(unittest.TestCase):
         text = module.render_restore_file(CONFIRM, "20261121T100000Z", [("JOB", ("RUNERP", "Nightly Mail"))])
         self.assertIn("""BEGIN DBMS_SCHEDULER.ENABLE(name => '"RUNERP"."Nightly Mail"'); END;""", text)
 
+    # Seen live 2026-12-24: ORA-01927 for a grant with a start or end date, and --restore made such a grant permanent.
+    def test_a_grant_with_dates_is_removed_and_restored_with_them(self) -> None:
+        script = module.apply_script(("RUNERP",), CONFIRM)
+        self.assertIn("start_date => FROM_TZ(e.start_date, 'UTC'), end_date => FROM_TZ(e.end_date, 'UTC')", script)
+        dated = "NEUTRALIZE|{}|ACE|RUNERP|temp.example.com|||CONNECT|2026-12-24T16:44:25.200658|2027-01-23T14:44:25.000000\n"
+        plan = EMPTY_INVENTORY.replace("NEUTRALIZE|END", dated.format("ROW") + "NEUTRALIZE|END")
+        applied = APPLY_OUTPUT.split("NEUTRALIZE|UNDO")[0] + dated.format("UNDO") + "NEUTRALIZE|SUMMARY|1|0\n"
+        code, out, err = self._apply(FakeSqlcl(applied, plan=plan))
+        self.assertEqual(0, code, out + err)
+        path = self.undo_files()[0]
+        text = path.read_text(encoding="utf-8")
+        self.assertIn(
+            "principal_type => XS_ACL.PTYPE_DB, "
+            "start_date => TO_TIMESTAMP_TZ('2026-12-24T16:44:25.200658 UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.FF6 TZR'), "
+            "end_date => TO_TIMESTAMP_TZ('2027-01-23T14:44:25.000000 UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.FF6 TZR')));", text)
+        self.assertEqual(1, module.validate_restore_file(path, CONFIRM))
+        for start, end in (("", "2027-01-23T14:44:25.000000"), ("2026-12-24T16:44:25.200658", "")):
+            path.write_text(module.render_restore_file(
+                CONFIRM, "x", [("ACE", ("RUNERP", "h.example.com", "", "", "CONNECT", start, end))]), encoding="utf-8", newline="\n")
+            self.assertEqual(1, module.validate_restore_file(path, CONFIRM))
+            self.assertEqual(1, path.read_text(encoding="utf-8").count("TO_TIMESTAMP_TZ"))
+        code, out, err = self._apply(FakeSqlcl(applied, plan=plan.replace("2027-01-23T14", "2027-01-23'T14")))
+        self.assertEqual(2, code, out + err)
+
+    def test_a_job_that_still_runs_is_named_with_the_statement_that_stops_it(self) -> None:
+        running = "NEUTRALIZE|ROW|RUNNING|E2E_CODE|Long Runner|77\n"
+        output = APPLY_OUTPUT.replace("NEUTRALIZE|SUMMARY", running + "NEUTRALIZE|SUMMARY")
+        stop = """DBMS_SCHEDULER.STOP_JOB(job_name => '"E2E_CODE"."Long Runner"', force => TRUE)"""
+        code, out, err = self._apply(FakeSqlcl(output, plan=PLAN_OUTPUT))
+        self.assertEqual(1, code, out + err)
+        self.assertIn("STILL RUNNING E2E_CODE.Long Runner (session 77)", err)
+        self.assertIn(stop, err)
+        self.assertIn("Changed 4 object(s), 0 failure(s)", out)
+        script = module.apply_script(("RUNERP",), CONFIRM)
+        self.assertGreater(script.index("dba_scheduler_running_jobs"), script.index("REMOVE_HOST_ACE"))
+        code, out, err, _ = self.run_main(["--check"], sqlcl=FakeSqlcl(EMPTY_INVENTORY.replace("NEUTRALIZE|END", running + "NEUTRALIZE|END")))
+        self.assertEqual(1, code, out + err)
+        self.assertIn(stop, out)
+        self.assertNotIn("run `", out.split("ACTIVE:")[1])
+
+    def test_a_name_with_the_separator_or_a_backslash_comes_back_unchanged(self) -> None:
+        plan = EMPTY_INVENTORY.replace("NEUTRALIZE|END", "NEUTRALIZE|ROW|JOB|RUNERP|A\\pB \\\\ C|SCHEDULED\nNEUTRALIZE|END")
+        report = module.parse_report(plan)
+        self.assertEqual([("RUNERP", "A|B \\ C", "SCHEDULED")], report.rows_of("JOB"))
+        for script in (module.inventory_script(("RUNERP",)), module.apply_script(("RUNERP",), CONFIRM)):
+            self.assertIn("FUNCTION esc(p_text VARCHAR2)", script)
+            self.assertIn("esc(j.job_name)", script)
+
+    def test_a_dba_login_without_the_apex_role_gets_the_grant_it_needs(self) -> None:
+        output = APPLY_OUTPUT.replace("NEUTRALIZE|SUMMARY|4|0", (
+            "NEUTRALIZE|FAILED|AUTOMATION|9201/nightly|ORA-20001: Package variable g_security_group_id must be set.\n"
+            "NEUTRALIZE|SUMMARY|4|1"))
+        code, out, err = self._apply(FakeSqlcl(output, plan=PLAN_OUTPUT))
+        self.assertEqual(1, code, out + err)
+        self.assertIn("GRANT APEX_ADMINISTRATOR_ROLE TO DBA_OPS", err)
+
     def test_an_undo_file_written_before_job_names_were_quoted_still_restores(self) -> None:
         path = self.make_undo_file()
         path.write_text(path.read_text(encoding="utf-8").replace('"RUNERP"."PAY_SADAD"', "RUNERP.PAY_SADAD"),
@@ -366,7 +422,7 @@ class StagingNeutralizeTests(unittest.TestCase):
             "NEUTRALIZE|END",
             "NEUTRALIZE|ROW|JOB|RUNERP|PAY_SADAD|SCHEDULED\n"
             "NEUTRALIZE|ROW|AUTOMATION|130|CUST_MAIL|WS|ACTIVE\n"
-            "NEUTRALIZE|ROW|ACE|RUNERP|smtp.example.com|25|25|CONNECT\n"
+            "NEUTRALIZE|ROW|ACE|RUNERP|smtp.example.com|25|25|CONNECT||\n"
             "NEUTRALIZE|END",
         )
         code, out, err, _ = self.run_main(["--check"], sqlcl=FakeSqlcl(output))

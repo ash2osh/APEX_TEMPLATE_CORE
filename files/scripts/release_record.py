@@ -18,7 +18,8 @@ from typing import Any
 
 from .db_targets import Target
 from .release_state import (
-    database_conflicts, merge_state, recorded_execution_plan, staging_mismatches, state_identities, write_state,
+    database_conflicts, merge_state, plan_extends, recorded_execution_plan, resumed_in_plan_order, staging_mismatches,
+    state_identities, write_state,
 )
 from .sqlcl_session import SqlclError, SqlclTimeout, bash_command
 from .release_base import (
@@ -160,6 +161,20 @@ def _capture_live_hashes(
     return hashes
 
 
+def _plan_notes(
+    pre: PreflightResult, plan: Sequence[Mapping[str, str]], recorded: Sequence[Mapping[str, str]] | None, *, older_record: bool
+) -> list[str]:
+    """What a staging run that skipped steps did not prove about the order production uses."""
+    if older_record:
+        return ["the older staging record has no step order; this run records the order in release.json"]
+    known = {step["file"] for step in recorded or ()}
+    skipped = {step["file"] for step in plan if step["section"] == "code"} - set(pre.to_apply)
+    added = [step["file"] for step in plan if step["section"] == "ddl" and step["file"] not in known]
+    if not (known and skipped and added):
+        return []
+    return [f"production runs {', '.join(added)} before the 02-code files; staging already had {len(skipped)} of them"]
+
+
 def _record_run_state(
     repo_root: Path,
     slug: str,
@@ -217,15 +232,21 @@ def _record_run_state(
         previous = None
     superseded = [step.rel_file for step in pre.superseded]
     plan = pre.execution_plan
-    ddl_order = [step["file"] for step in plan if step["section"] == "ddl"]
-    resumed_in_order = not pre.resumed or (
-        recorded_execution_plan(pre.partial, superseded) == plan and pre.resumed == ddl_order[:len(pre.resumed)]
-    )
-    # ASHARIF 2026-12-03: a delta may retain proof, but cannot certify an order it skipped.
+    # ASHARIF 2026-12-03: a delta may retain proof, but cannot certify an order it skipped. 2026-12-24: a step added at
+    # the end of its section ran after the staged ones, as in production, and a record from before the plan existed
+    # (or from adopt) gets it now: --full, the only other way, fails on the first CREATE TABLE.
     completed = set(pre.to_apply) | set(pre.resumed)
-    completed_plan = (completed == pre.current_shas.keys() and resumed_in_order) or (
-        recorded_execution_plan(previous, superseded) == plan
+    recorded_plan = recorded_execution_plan(previous, superseded)
+    older_record = previous is not None and "executionPlan" not in previous
+    completed_plan = (
+        (completed == pre.current_shas.keys()
+         and (not pre.resumed or resumed_in_plan_order(pre.partial, plan, pre.resumed, superseded)))
+        or (recorded_plan is not None and plan_extends(recorded_plan, plan))
+        or older_record
     )
+    if env == "staging":
+        for note in _plan_notes(pre, plan, recorded_plan, older_record=older_record and completed != pre.current_shas.keys()):
+            print(f"  NOTE: {note}", flush=True)
     new_state = merge_state(
         previous,
         slug=slug,

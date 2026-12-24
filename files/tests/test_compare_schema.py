@@ -1,10 +1,12 @@
 import unittest
 
+from scripts import compare_schema
 from scripts.schema_catalog import ObjectDefinition, ObjectKey, SchemaInventory, SchemaSnapshot
 from scripts.compare_schema import (
     Selection,
     compare_snapshots,
     parse_exact_selector,
+    render_report,
     select_objects,
     validate_selector_inputs,
 )
@@ -228,6 +230,18 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(report.exit_code, 2)
         self.assertTrue(any(item["code"] == "SELF_COMPARISON" for item in report.selection["errors"]))
 
+    def test_a_missing_definition_is_named_and_a_failed_snapshot_is_reported_once(self) -> None:
+        source_inv = inventory("APP_DEV", "DEVDB", [("P", "PROCEDURE", {}), ("Q", "PROCEDURE", {})])
+        target_inv = inventory("APP_STAGE", "STAGEDB", [("P", "PROCEDURE", {}), ("Q", "PROCEDURE", {})])
+        keys = (("P", "PROCEDURE"), ("Q", "PROCEDURE"))
+        failed = {"code": "SNAPSHOT_UNAVAILABLE", "side": "source", "message": "ORA-20992"}
+        report = compare_snapshots(snap(source_inv, []), snap(target_inv, []), Selection(keys, (failed,)))
+        text = render_report(report, "text")
+        self.assertIn("UNKNOWN/UNSUPPORTED [SNAPSHOT_UNAVAILABLE] source: ORA-20992", text)
+        self.assertIn("UNKNOWN/UNSUPPORTED [MISSING_SELECTED_DEFINITION] target PROCEDURE P: ", text)
+        self.assertNotIn("[MISSING_SELECTED_DEFINITION] source", text)
+        self.assertEqual(report.exit_code, 2)
+
     def test_self_comparison_does_not_report_missing_selected_definitions(self) -> None:
         source_inv = inventory("APP_DEV", "DEVDB", [("T", "TABLE", {})])
         target_inv = inventory("APP_DEV", "DEVDB", [("T", "TABLE", {})])
@@ -239,6 +253,24 @@ class ComparisonTests(unittest.TestCase):
         self.assertFalse(report.coverage["complete"])
         self.assertEqual([item["code"] for item in report.differences], ["SELF_COMPARISON"])
         self.assertFalse(any(item["code"] == "MISSING_SELECTED_DEFINITION" for item in report.differences))
+
+
+class EnvironmentReportTextTests(unittest.TestCase):
+    # Seen live 2026-12-24: 14,204 of the 14,304 lines of a compare-env report were identical public synonyms.
+    def test_identical_records_are_counted_in_text_and_listed_in_json(self) -> None:
+        side = {"environment": "dev", "schema": "APP"}
+        identical = [{"classification": "identical", "section": "synonyms", "name": f"PUBLIC.S{n}"} for n in range(1200)]
+        report = {
+            "source": side, "target": side, "readiness": "ready", "exit_code": 0, "blockers": [], "notCompared": [],
+            "differences": [{"classification": "different", "section": "tables", "name": "T1", "fields": ["status"]}],
+            "identical": [{"classification": "identical", "section": "roles", "name": "R1"}, *identical],
+        }
+        text = compare_schema.render_environment_report(report, "text")
+        self.assertIn("  different: tables T1 (fields: status)", text)
+        self.assertIn("  roles: 1\n  synonyms: 1200\n  (--format json lists each one)", text)
+        self.assertNotIn("PUBLIC.S1", text)
+        self.assertIn("- synonyms: 1200", compare_schema.render_environment_report(report, "markdown"))
+        self.assertIn("PUBLIC.S1199", compare_schema.render_environment_report(report, "json"))
 
 
 if __name__ == "__main__":
