@@ -110,6 +110,20 @@ class StagingNeutralizeTests(unittest.TestCase):
     def undo_files(self) -> list[Path]:
         return sorted(self.restore_directory().glob("*-restore.sql"))
 
+    def test_an_undo_file_that_cannot_be_rewritten_keeps_the_one_from_before_the_change(self) -> None:
+        # Found in the review of 2026-12-24: with a full disk the rewrite in place left an empty undo file.
+        def full_disk(*_: object, **__: object) -> None:
+            raise OSError(28, "No space left on device")
+
+        fake = FakeSqlcl(APPLY_OUTPUT, plan=PLAN_OUTPUT)
+        with patch("scripts.staging_neutralize.os.replace", full_disk):
+            code, out, err, _ = self.run_main(["--apply", "--confirm-target", CONFIRM, "-y"], sqlcl=fake)
+        self.assertEqual(fake.undo_at_apply, [p.read_text(encoding="utf-8") for p in self.undo_files()])
+        self.assertEqual([], list(self.restore_directory().glob("*.tmp")))
+        self.assertEqual(0, code)
+        self.assertIn("Undo file:", out)
+        self.assertIn("No space left on device", err)
+
     # ---- configuration refusals -------------------------------------------------------------
 
     def test_missing_dba_connection_is_refused_before_any_sql(self) -> None:

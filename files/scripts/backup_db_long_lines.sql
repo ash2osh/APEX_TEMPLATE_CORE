@@ -42,7 +42,7 @@ DECLARE
           l_shown := l_shown || UNISTR('\FFFD');
           l_cut := DBMS_LOB.INSTR(p_ddl, l_before || l_shown || l_after, l_from);
           IF l_cut > 0 THEN
-            l_cut := l_cut + LENGTH(l_before);
+            l_cut := l_cut + LENGTH2(l_before);  -- a CLOB counts a 4-byte character as two
             p_ddl := SUBSTR(p_ddl, 1, l_cut - 1)
                      || UTL_RAW.CAST_TO_VARCHAR2(UTL_RAW.CONCAT(UTL_RAW.SUBSTR(l_left, -l_tail), UTL_RAW.SUBSTR(l_right, 1, l_head)))
                      || SUBSTR(p_ddl, l_cut + l_marks);

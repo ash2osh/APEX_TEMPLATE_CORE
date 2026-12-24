@@ -675,6 +675,18 @@ def do_check(connection: str, principals: Sequence[str], run_base: Path) -> int:
     return EXIT_OK
 
 
+def _replace_undo_file(path: Path, text: str) -> None:
+    """Write the new undo file beside the old one first: a full disk must not cost the undo list."""
+    temporary = path.with_suffix(".tmp")
+    try:
+        temporary.write_text(text, encoding="utf-8", newline="\n")
+        os.replace(temporary, path)
+    except OSError as error:
+        temporary.unlink(missing_ok=True)
+        print(f"WARNING: the undo file could not be updated ({error}); it still lists everything that was active before the "
+              "change, so it restores the copy as it was", file=sys.stderr)
+
+
 def do_apply(args: argparse.Namespace, connection: str, principals: Sequence[str],
              repo_root: Path, run_base: Path) -> int:
     confirmed = args.confirm_target
@@ -711,7 +723,7 @@ def do_apply(args: argparse.Namespace, connection: str, principals: Sequence[str
         # What the block reached is unknown: keep everything that was active, and anything it reported besides.
         undo = planned + [item for item in report.undo if item not in planned]
     if undo:
-        restore_path.write_text(render_restore_file(confirmed, stamp, undo), encoding="utf-8", newline="\n")
+        _replace_undo_file(restore_path, render_restore_file(confirmed, stamp, undo))
         print(f"Undo file: {restore_path}")
     else:
         restore_path.unlink(missing_ok=True)

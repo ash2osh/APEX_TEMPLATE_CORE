@@ -167,9 +167,10 @@ def cannot_run_reason(path: str, root: Path = ROOT) -> str | None:
     """
     text = (root / path).read_text(encoding="utf-8", errors="replace")
     for name in re.findall(r"(?m)^(?:import|from)[ \t]+(_[A-Za-z]\w*)", text):
-        if name != "__future__" and not (root / "tests" / f"{name}.py").is_file() and not (root / f"{name}.py").is_file():
+        places = (root / "tests" / f"{name}.py", root / "tests" / name, root / f"{name}.py", root / name)
+        if name not in sys.stdlib_module_names and not any(place.exists() for place in places):
             return f"it needs tests/{name}.py, which this project removed; remove the test as well, or restore the helper"
-    if "unittest" not in text:
+    if "unittest" not in text and not re.search(r"(?m)^class[ \t]+\w+[ \t]*\([^)]*\w", text):
         return "it holds no unittest class; run it with the project's own test runner"
     return None
 
@@ -299,10 +300,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         untracked = git_lines("ls-files", "--others", "--exclude-standard", "--", *UNTRACKED_CHECKED_DIRS)
         results.append(("Untracked files", untracked_step(untracked)))
     changed_tests = set(changed_test_files(paths, ROOT))
+    not_run = 0
     for test in test_modules_to_run(paths, ROOT):
         reason = cannot_run_reason(test, ROOT) if (ROOT / ".template-lock.json").exists() else None
         if reason:
             print(f"note: {test} was not run: {reason}", flush=True)
+            not_run += 1
             continue
         label = f"Changed test {test}" if test in changed_tests else f"Contract test {test}"
         results.append((label, step(label, [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", Path(test).name, "-v"])))
@@ -320,6 +323,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("some checks failed; fix them before pushing", flush=True)
         print("CHECKS FAILED: " + "; ".join(failed), flush=True)
         return 1
+    if not_run:
+        print(f"all checks passed, but {not_run} changed test file{'s were' if not_run > 1 else ' was'} not run "
+              "(see the notes above)", flush=True)
+        return 0
     print("all checks passed; CI also runs the full suite on Linux, Windows and macOS", flush=True)
     return 0
 

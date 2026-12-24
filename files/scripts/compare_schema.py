@@ -442,6 +442,11 @@ def compare_snapshots(source: SchemaSnapshot, target: SchemaSnapshot, selection:
                     differences.append(_unknown("MISSING_SELECTED_DEFINITION", "selected object exists in ALL_OBJECTS but its complete DDL was not returned", side=side, name=name, object_type=object_type))
                     coverage["complete"] = False
 
+    # An object the other side has but whose definition was not read is unknown there, not missing or extra.
+    unread_source, unread_target = (
+        {(item.name, item.object_type) for item in snapshot.inventory if item not in snapshot.objects}
+        for snapshot in (source, target)
+    )
     for key in sorted(set(source_index) | set(target_index)):
         source_values = source_index.get(key, [])
         target_values = target_index.get(key, [])
@@ -460,9 +465,9 @@ def compare_snapshots(source: SchemaSnapshot, target: SchemaSnapshot, selection:
                     object_type, source={"owner": source_definition.key.owner, "name": source_definition.key.name, "raw_ddl": source_definition.raw_ddl, "attributes": source_definition.attributes},
                     target={"owner": target_definition.key.owner, "name": target_definition.key.name, "raw_ddl": target_definition.raw_ddl, "attributes": target_definition.attributes},
                 ))
-        for definition, _normalized in source_values[paired:]:
+        for definition, _normalized in [] if key[:2] in unread_target else source_values[paired:]:
             differences.append(_difference("MISSING_ON_TARGET", definition.key.name, definition.key.object_type, source={"owner": definition.key.owner, "raw_ddl": definition.raw_ddl}, target=None))
-        for definition, _normalized in target_values[paired:]:
+        for definition, _normalized in [] if key[:2] in unread_source else target_values[paired:]:
             differences.append(_difference("EXTRA_ON_TARGET", definition.key.name, definition.key.object_type, source=None, target={"owner": definition.key.owner, "raw_ddl": definition.raw_ddl}))
 
     if not coverage["complete"]:

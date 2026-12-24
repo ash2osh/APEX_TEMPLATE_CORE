@@ -242,6 +242,18 @@ class ComparisonTests(unittest.TestCase):
         self.assertNotIn("[MISSING_SELECTED_DEFINITION] source", text)
         self.assertEqual(report.exit_code, 2)
 
+    def test_an_object_whose_definition_was_not_read_is_not_called_missing_or_extra(self) -> None:
+        source_inv = inventory("APP_DEV", "DEVDB", [("T1", "TABLE", {}), ("T2", "TABLE", {})])
+        target_inv = inventory("APP_STAGE", "STAGEDB", [("T1", "TABLE", {}), ("T3", "TABLE", {})])
+        keys = (("T1", "TABLE"), ("T2", "TABLE"), ("T3", "TABLE"))
+        failed = {"code": "SNAPSHOT_UNAVAILABLE", "side": "source", "message": "ORA-20992"}
+        report = compare_snapshots(
+            snap(source_inv, []), snap(target_inv, [table("APP_STAGE", "T1"), table("APP_STAGE", "T3")]),
+            Selection(keys, (failed,)),
+        )
+        self.assertEqual([item["name"] for item in report.differences if item["kind"] == "EXTRA_ON_TARGET"], ["T3"])
+        self.assertEqual(report.exit_code, 2)
+
     def test_self_comparison_does_not_report_missing_selected_definitions(self) -> None:
         source_inv = inventory("APP_DEV", "DEVDB", [("T", "TABLE", {})])
         target_inv = inventory("APP_DEV", "DEVDB", [("T", "TABLE", {})])

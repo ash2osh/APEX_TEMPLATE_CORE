@@ -8,11 +8,14 @@ them without a word, and Git then had no record of what production runs. Reads G
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 SHOWN = 5
+# The two Git-ignored files `team.sh export` writes in an app folder; they are no part of the application.
+LOCAL_APP_FILES = ("apex-team-export.json", "deployments/default.json")
 
 
 def _git(root: Path, *arguments: str) -> subprocess.CompletedProcess[bytes] | None:
@@ -23,11 +26,22 @@ def _git(root: Path, *arguments: str) -> subprocess.CompletedProcess[bytes] | No
 
 
 def uncommitted_files(root: Path, app_dir: Path) -> list[str] | None:
-    """Changed or untracked files of the application folder, or None when Git cannot tell."""
-    result = _git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--", str(app_dir))
-    if result is None or result.returncode != 0:
+    """Changed, untracked or ignored files of the application folder, or None when Git cannot tell.
+
+    An import takes the folder as it is, so a file that .gitignore hides is installed as well.
+    """
+    result = _git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--no-renames",
+                  "--", str(app_dir))
+    top = _git(root, "rev-parse", "--show-toplevel")
+    if result is None or top is None or result.returncode != 0 or top.returncode != 0:
         return None
-    return sorted(entry[3:] for entry in result.stdout.decode("utf-8", "backslashreplace").split("\0") if entry)
+    base = Path(top.stdout.decode("utf-8", "surrogateescape").rstrip("\r\n"))
+    local = {(app_dir / name).resolve() for name in LOCAL_APP_FILES}
+    entries = [entry for entry in result.stdout.decode("utf-8", "backslashreplace").split("\0") if entry]
+    return sorted(
+        "".join(char if char.isprintable() else ascii(char)[1:-1] for char in entry[3:])
+        for entry in entries if not (entry.startswith("!!") and (base / entry[3:]).resolve() in local)
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -42,9 +56,17 @@ def main(argv: list[str] | None = None) -> int:
             stream.reconfigure(errors="backslashreplace")
 
     root, app_dir = args.repo_root.resolve(), args.app_dir.resolve()
+    # A folder outside apps/ (--app-source-dir) is the copy release run made from a commit; one inside is the source itself.
+    if not any(path.is_relative_to(base / "apps") for path, base in (
+            (app_dir, root), (Path(os.path.abspath(args.app_dir)), Path(os.path.abspath(args.repo_root))))):
+        return 0
     label = app_dir.relative_to(root).as_posix() if app_dir.is_relative_to(root) else str(app_dir)
     changed = uncommitted_files(root, app_dir)
     if changed is None:
+        if args.env == "prod" and not args.warn_only:
+            print(f"deploy error: Git cannot tell whether {label} is committed; production gets committed source only, so run "
+                  f"'git status -- {label}' and solve what it reports first", file=sys.stderr)
+            return 2
         print(f"NOTE: Git cannot tell whether {label} is committed, so this was not checked", file=sys.stderr)
         return 0
     if not changed:

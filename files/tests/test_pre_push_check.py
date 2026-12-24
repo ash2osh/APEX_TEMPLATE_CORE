@@ -347,12 +347,24 @@ class ToolStepTests(unittest.TestCase):
         self.assertEqual(["Changed test tests/test_own.py"], [label for label, _ in self.calls if label.startswith("Changed test")])
         self.assertIn("note: tests/test_new.py was not run: it needs tests/_test_subprocess_safety.py, which this project removed", output)
         self.assertIn("note: tests/test_plain.py was not run: it holds no unittest class", output)
+        self.assertIn("all checks passed, but 2 changed test files were not run (see the notes above)", output)
+        self.assertNotIn("all checks passed;", output)
 
         (self.root / ".template-lock.json").unlink()
         (self.root / ".core-stamp.json").write_text("{}", encoding="utf-8")
         self.calls.clear()
         self.run_check([], paths, {"ruff": "/fake/ruff"})
         self.assertEqual(3, len([label for label, _ in self.calls if label.startswith("Changed test")]))
+
+    # Found in the review of 2026-12-24: both were skipped although unittest runs them.
+    def test_a_downstream_project_runs_a_test_with_its_own_base_class_or_a_private_standard_module(self):
+        (self.root / "tests").mkdir(exist_ok=True)
+        (self.root / "tests/test_based.py").write_text("from project_base import Base\n\n\nclass OneTests(Base):\n    pass\n", encoding="utf-8")
+        (self.root / "tests/test_thread.py").write_text("import _thread\nimport unittest\n", encoding="utf-8")
+        (self.root / ".template-lock.json").write_text("{}", encoding="utf-8")
+        _, output = self.run_check([], ["tests/test_based.py", "tests/test_thread.py"], {"ruff": "/fake/ruff"})
+        self.assertNotIn("was not run: it", output)
+        self.assertEqual(2, len([label for label, _ in self.calls if label.startswith("Changed test")]))
 
     def test_contract_modules_run_as_their_own_labelled_steps(self):
         (self.root / "tests").mkdir(exist_ok=True)

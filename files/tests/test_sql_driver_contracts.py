@@ -304,6 +304,11 @@ class BackupDbTriggerSequenceSqlTests(unittest.TestCase):
                 self.assertIn("LENGTHB(long_line.text) = 4000", select)
                 self.assertIn(f"long_line.type = '{source_type}'", select)
 
+    def test_the_place_of_a_cut_is_counted_in_the_units_of_a_clob(self) -> None:
+        # A character outside the basic plane is one character of a VARCHAR2 and two units of a CLOB.
+        text = (ROOT / "scripts" / "backup_db_long_lines.sql").read_text(encoding="utf-8")
+        self.assertIn("l_cut := l_cut + LENGTH2(l_before);", text)
+
     def test_both_wrappers_put_the_mending_script_where_the_driver_runs(self) -> None:
         # The driver runs in a staging directory, so a script it calls must be there too.
         self.assertIn('cp -- "$REPO_ROOT/scripts/backup_db_long_lines.sql" "$STAGING_DIR/scripts/"',

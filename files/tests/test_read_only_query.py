@@ -76,14 +76,24 @@ class ReadOnlyQueryGateTests(unittest.TestCase):
             ("  Error Message = ORA-12541: Cannot connect. No listener at host h port 1. (CONNECTION_ID=gZ==)", "No listener at host h port 1."),
             ("ORA-01722: unable to convert string value containing 'salary 900' to a number", "the query failed with ORA-01722 (its text"),
             ("something else", "SQLcl did not complete; the query result is unknown and withheld"),
+            # A row that quotes an Oracle error came out before the query failed (review of 2026-12-24).
+            ('ROQ_1_DATA_BEGIN\n"ORA-01031: user SMITH read salary 900"\nORA-01722: unable to convert salary 900\n',
+             "SQLcl printed ORA-01722 between the rows"),
+            ('ROQ_1_DATA_BEGIN\n"first line\nORA-00942: salary 900 rejected"\nROQ_1_DATA_END\nROQ_1_SUCCESS\n',
+             "SQLcl printed ORA-00942 between the rows"),
+            ('ROQ_1_DATA_BEGIN\n"Error starting at line : 9 File @ /tmp/other/query.sql\nSQL Error: ORA-00942: salary 900"\n',
+             "SQLcl did not complete; the query result is unknown and withheld"),
+            ('ROQ_1_DATA_BEGIN\n"ORA-00904: salary 900"\nError starting at line : 9 File @ /tmp/run/query.sql\n'
+             'SQL Error: ORA-00942: table or view "A"."B" does not exist\n',
+             'the query failed: ORA-00942: table or view "A"."B" does not exist'),
         ):
             with self.subTest(output=output):
-                text = read_only_query._failure_text(SqlclError("SQLcl exited with status 1", run_dir, output))
+                text = read_only_query._failure_text(SqlclError("SQLcl exited with status 1", run_dir, output), "ROQ_1")
                 self.assertIn(expected, text)
                 self.assertNotIn("salary", text)
                 self.assertNotIn("CONNECTION_ID", text)
         timeout = SqlclTimeout(run_dir, phase="preconditions", timeout_seconds=60, elapsed_seconds=60.1, output="ORA-00904: x")
-        self.assertIn("within the limit (60 s)", read_only_query._failure_text(timeout))
+        self.assertIn("within the limit (60 s)", read_only_query._failure_text(timeout, "ROQ_1"))
 
     def test_literal_markers_quotes_quoted_identifiers_and_comments_are_data(self) -> None:
         sql = (

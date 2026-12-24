@@ -25,6 +25,7 @@ from .sqlcl_session import SqlclError, SqlclTimeout, bash_command
 from .release_base import (
     BundleStep, PreflightResult, ReleaseError, _read_json_object, _safe_bundle_dir, _utc_now, _write_json_lf,
 )
+from .release_git import _staged_order_from_git
 from .release_source import compute_source_sha256
 from .release_session import _fetch_schema_objects, _source_text_for_hash
 
@@ -165,8 +166,11 @@ def _plan_notes(
     pre: PreflightResult, plan: Sequence[Mapping[str, str]], recorded: Sequence[Mapping[str, str]] | None, *, older_record: bool
 ) -> list[str]:
     """What a staging run that skipped steps did not prove about the order production uses."""
+    if older_record and recorded is None:
+        return ["the order staging ran these steps in is not known: the older staging record has none, and Git does not "
+                "show it (the steps were not committed when they ran, or that commit is gone); production will refuse"]
     if older_record:
-        return ["the older staging record has no step order; this run records the order in release.json"]
+        return ["the older staging record has no step order; it was taken from release.json at the commits staging ran"]
     known = {step["file"] for step in recorded or ()}
     skipped = {step["file"] for step in plan if step["section"] == "code"} - set(pre.to_apply)
     added = [step["file"] for step in plan if step["section"] == "ddl" and step["file"] not in known]
@@ -233,16 +237,17 @@ def _record_run_state(
     superseded = [step.rel_file for step in pre.superseded]
     plan = pre.execution_plan
     # ASHARIF 2026-12-03: a delta may retain proof, but cannot certify an order it skipped. 2026-12-24: a step added at
-    # the end of its section ran after the staged ones, as in production, and a record from before the plan existed
-    # (or from adopt) gets it now: --full, the only other way, fails on the first CREATE TABLE.
+    # the end of its section ran after the staged ones, as in production. A record from before the plan existed (or from
+    # adopt) gets the order of the commits it names, never the order release.json has now.
     completed = set(pre.to_apply) | set(pre.resumed)
-    recorded_plan = recorded_execution_plan(previous, superseded)
     older_record = previous is not None and "executionPlan" not in previous
+    if previous is not None and older_record:
+        previous = {**previous, "executionPlan": _staged_order_from_git(repo_root, slug, previous)}
+    recorded_plan = recorded_execution_plan(previous, superseded)
     completed_plan = (
         (completed == pre.current_shas.keys()
          and (not pre.resumed or resumed_in_plan_order(pre.partial, plan, pre.resumed, superseded)))
         or (recorded_plan is not None and plan_extends(recorded_plan, plan))
-        or older_record
     )
     if env == "staging":
         for note in _plan_notes(pre, plan, recorded_plan, older_record=older_record and completed != pre.current_shas.keys()):

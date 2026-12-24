@@ -8,13 +8,13 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from .release_base import BundleStep, ReleaseError, _GIT_ENV_DROP, _is_reparse_or_symlink, _parse_json_object_bytes
 from .release_manifest import _load_and_validate_manifest
-from .release_state import LOCAL_APP_FILES
+from .release_state import LOCAL_APP_FILES, text_sha256
 
 
 def _git_run(repo_root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
@@ -53,6 +53,40 @@ def _git_cat_file_blob(repo_root: Path, commit: str, repo_rel: str) -> bytes:
         detail = proc.stderr.decode("utf-8", "replace").strip() or f"exit {proc.returncode}"
         raise ReleaseError(f"cannot read {repo_rel} from Git commit {commit[:12]}: {detail}")
     return proc.stdout
+
+
+def _staged_order_from_git(repo_root: Path, slug: str, state: Mapping[str, Any]) -> list[dict[str, str]] | None:
+    """The order staging ran the recorded steps in, read from release.json at the commits the record names.
+
+    ASHARIF 2026-12-24: for a record without a step order (older than that rule, or written by adopt). None when Git
+    cannot show it: a commit is gone, or a file was not committed yet when it ran.
+    """
+    runs: dict[str, tuple[str, dict[str, str]]] = {}
+    for rel_file, entry in (state.get("steps") or {}).items():
+        commit, at, sha = (entry.get(key) if isinstance(entry, dict) else None for key in ("commit", "at", "sha256"))
+        if not (isinstance(at, str) and isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40,64}", str(commit))):
+            return None
+        first, files = runs.get(str(commit), (at, {}))
+        runs[str(commit)] = (min(first, at), {**files, rel_file: sha})
+    order: list[dict[str, str]] = []
+    for commit, (_, files) in sorted(runs.items(), key=lambda run: run[1][0]):
+        rel = f"releases/{slug}/release.json"
+        try:
+            manifest = _parse_json_object_bytes(_git_cat_file_blob(repo_root, commit, rel), rel)
+            for rel_file, sha in files.items():
+                if text_sha256(_git_cat_file_blob(repo_root, commit, f"releases/{slug}/{rel_file}").decode("utf-8")) != sha:
+                    return None
+            plan = [
+                {"file": step["file"], "schema": step["schema"], "section": section}
+                for section in ("ddl", "code", "ords", "verify") for step in manifest.get(section) or ()
+            ]
+        except (ReleaseError, OSError, subprocess.SubprocessError, UnicodeDecodeError, KeyError, TypeError):
+            return None
+        if not files.keys() <= {step["file"] for step in plan}:
+            return None
+        known = {step["file"] for step in order}
+        order.extend(step for step in plan if step["file"] not in known)
+    return order
 
 
 def _collect_disk_repo_paths(repo_root: Path, rel_dir: str) -> list[str]:

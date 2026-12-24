@@ -1077,7 +1077,7 @@ def run_query(
                     f"query names a database function: {', '.join(names)}; qualify a column with its relation alias "
                     "(alias.column), using an alias that is not the name of a package or schema"
                 ) from None
-            raise QueryError(_failure_text(error)) from None
+            raise QueryError(_failure_text(error, marker)) from None
         return parse_query_output(result.output, marker, target, max_rows=max_rows)
 
 
@@ -1089,14 +1089,29 @@ _NAMED_ERRORS = {
 }
 
 
-def _failure_text(error: SqlclError) -> str:
-    """Why SQLcl failed, without the query text or a data value."""
+def _failure_text(error: SqlclError, marker: str) -> str:
+    """Why SQLcl failed, without the query text or a data value.
+
+    Once the query runs, its rows are in the output too, and a value can read like an Oracle error. Only the error block
+    of SQLcl names this run's driver, whose directory has a random name, so only that block is trusted for a text.
+    """
     if isinstance(error, SqlclTimeout):
         return f"SQLcl did not complete within the limit ({error.timeout_seconds:g} s); the query result is unknown and withheld"
     output = error.output or ""
     unknown = re.search(r"(?m)^\s*Unknown connection (\S+)", output)
     if unknown:
         return f"SQLcl has no saved connection named {unknown.group(1)}; correct the name in .env or save the connection"
+    rows = re.search(rf"(?m)^{re.escape(marker)}_DATA_BEGIN[ \t]*\r?$", output)
+    if rows:
+        output = output[rows.end():]
+        block = list(re.finditer(rf"(?m)^Error starting at line\b.*{re.escape(error.run_dir.name)}[\\/]query\.sql", output))
+        if not block:
+            code = re.search(r"(?m)^(ORA-\d{5}|SP2-\d{4}):", output)
+            if code is None:
+                return "SQLcl did not complete; the query result is unknown and withheld"
+            return (f"SQLcl printed {code.group(1)} between the rows: a row could not be read, or a value in the result holds "
+                    "that text; the result is withheld")
+        output = output[block[-1].end():]
     found = re.search(r"(?<![\w-])(ORA-\d{5}|SP2-\d{4}): ?([^\r\n]*)", output)
     if found is None:
         return "SQLcl did not complete; the query result is unknown and withheld"

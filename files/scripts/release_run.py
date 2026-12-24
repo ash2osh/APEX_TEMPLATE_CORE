@@ -17,7 +17,8 @@ from typing import Any
 
 from .db_targets import Target
 from .release_state import (
-    build_partial, clear_partial, failed_prod_path, resumed_in_plan_order, write_failed_record, write_partial,
+    StateError, build_partial, clear_partial, failed_prod_path, partial_has_exact_invalid_names,
+    partial_invalid_baseline, resumed_in_plan_order, write_failed_record, write_partial,
 )
 from .release_base import (
     BundleStep, INTERRUPTED_MESSAGE, PreflightResult, ReleaseError, ReleaseUsageError, _acquire_release_lock,
@@ -91,6 +92,7 @@ class RunContext:
     before_invalids: dict[str, set[tuple[str, str]]] = field(default_factory=dict)
     # Objects a failed run left invalid: they were valid before it, so a repeated run still counts them as new.
     left_invalid: dict[str, set[tuple[str, str]]] = field(default_factory=dict)
+    unchecked_schemas: dict[str, str] = field(default_factory=dict)  # schemas without a step that could not be read
     after_invalids: dict[str, set[tuple[str, str]]] = field(default_factory=dict)
     new_invalids: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     recompiled: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
@@ -161,6 +163,9 @@ def _phase_preflight(ctx: RunContext) -> None:
         _say(line)
     for note in ctx.pre.gate_notes:
         _say(f"  NOTE: {note}")
+    if ctx.pre.partial is not None and ctx.pre.failed_record is None:
+        _say(f"  NOTE: --full does not compare with the failed run of {ctx.pre.partial.get('at')}: an object that run left "
+             "invalid counts as invalid before this one. Use --full only on a database restored since then.")
     ctx.manifest = ctx.pre.manifest
     ctx.manifest_baseline = json.loads(json.dumps(ctx.manifest))
     ctx.steps = ctx.pre.steps
@@ -562,6 +567,14 @@ def _write_partial_record(ctx: RunContext, error: str) -> None:
             ctx.pre.partial, plan, ctx.resumed_files, [step.rel_file for step in ctx.pre.superseded]
         ):
             plan = None
+        # A schema this run did not get to read keeps what the failed run before it recorded.
+        earlier = ctx.pre.failed_record or {}
+        kept = {schema: identity for schema, identity in (earlier.get("identities") or {}).items()
+                if schema not in ctx.before_invalids and schema in (earlier.get("beforeInvalids") or {})}
+        try:
+            kept_invalids = partial_invalid_baseline(earlier, kept)
+        except StateError:
+            kept, kept_invalids = {}, {}
         partial = build_partial(
             slug=ctx.slug,
             env=ctx.env,
@@ -572,19 +585,20 @@ def _write_partial_record(ctx: RunContext, error: str) -> None:
             commit=ctx.release_commit,
             error=_short_error(error),
             identities={**ctx.identities, **ctx.other_identities},
-            before_invalids=ctx.before_invalids,
+            before_invalids={**kept_invalids, **ctx.before_invalids},
             execution_plan=plan,
-            exact_invalid_names=_baseline_names_are_exact(ctx),
+            exact_invalid_names=_baseline_names_are_exact(ctx) and (not kept or partial_has_exact_invalid_names(earlier)),
         )
-        if partial["steps"] or ctx.finished_steps or ctx.left_invalid:
-            try:
-                if ctx.env == "prod":
-                    write_failed_record(failed_prod_path(ctx.repo_root, ctx.slug), "prod", partial)
-                else:
-                    write_partial(_safe_bundle_dir(ctx.repo_root, ctx.slug), ctx.env, partial)
-                    ctx.partial_status = f"written ({len(partial['steps'])} finished 01-ddl step(s))"
-            except OSError as write_exc:
-                ctx.partial_status = f"not written ({write_exc})"
+        partial["identities"] = {**kept, **partial["identities"]}
+        # Also without a finished step: the first file may have changed the database before the statement that failed.
+        try:
+            if ctx.env == "prod":
+                write_failed_record(failed_prod_path(ctx.repo_root, ctx.slug), "prod", partial)
+            else:
+                write_partial(_safe_bundle_dir(ctx.repo_root, ctx.slug), ctx.env, partial)
+                ctx.partial_status = f"written ({len(partial['steps'])} finished 01-ddl step(s))"
+        except OSError as write_exc:
+            ctx.partial_status = f"not written ({write_exc})"
 
 
 def _write_run_report(ctx: RunContext) -> None:
@@ -640,6 +654,8 @@ def _write_run_report(ctx: RunContext) -> None:
             f"- `{schema}` (no step in this bundle): before_invalid={len(ctx.before_invalids.get(schema, ()))}, "
             f"after_invalid={len(ctx.after_invalids.get(schema, ()))}, new_invalid={len(ctx.new_invalids.get(schema, ()))}"
         )
+    report_lines.extend(f"- `{schema}`: not checked for objects this run may break: {reason}"
+                        for schema, reason in ctx.unchecked_schemas.items())
     for schema, items in ctx.recompiled.items():
         if items:
             report_lines.append(f"- `{schema}` recompiled after apply: " + ", ".join(f"`{t} {n}`" for t, n in items))

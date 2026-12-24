@@ -230,7 +230,8 @@ def _capture_other_schemas(ctx: RunContext) -> None:
         except (ReleaseError, ReleaseUsageError) as exc:
             ctx.other_targets.pop(schema, None)
             ctx.before_invalids.pop(schema, None)
-            _say(f"  NOTE: {schema} is not checked for objects this run may break: {_short_error(str(exc))}")
+            ctx.unchecked_schemas[schema] = _short_error(str(exc))
+            _say(f"  NOTE: {schema} is not checked for objects this run may break: {ctx.unchecked_schemas[schema]}")
 
 
 def _check_other_schemas(ctx: RunContext) -> None:

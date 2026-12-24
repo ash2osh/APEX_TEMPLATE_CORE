@@ -108,7 +108,7 @@ from .release_git import (
     _collect_disk_repo_paths, _git_cat_file_blob, _git_cat_file_oid, _git_check_clean_dir,
     _git_check_ignored_paths, _git_create_release_tag, _git_head_sha, _git_ignored_bundle_paths,
     _git_ignored_dir_paths, _git_ls_files, _git_ls_tree_blobs, _git_run, _is_git_repo, _load_pinned_prod_bundle,
-    _resolve_and_materialize_prod_apps, _verify_prod_git_clean,
+    _resolve_and_materialize_prod_apps, _staged_order_from_git, _verify_prod_git_clean,
 )
 from .release_needs import (
     _bundle_installs, _drop_warning, _render_needs_driver, _self_installed_needs, _test_needs,

@@ -5,7 +5,6 @@ Part of `scripts.release`, which re-exports every name here.
 
 from __future__ import annotations
 
-import contextlib
 import difflib
 import json
 import os
@@ -316,11 +315,7 @@ def _preflight_bundle(
             ))
         except StateError as exc:
             raise ReleaseError(str(exc)) from exc
-        # Schemas without a step were not recorded before 2026-12-24; one that is missing here is read when the run starts.
-        for schema in (partial.get("beforeInvalids") or {}):
-            if schema not in resume_baseline:
-                with contextlib.suppress(StateError):
-                    resume_baseline.update(partial_invalid_baseline(partial, [schema]))
+        # A schema without a step is read when the run starts, and compared with this record there (failed_record).
 
     run_set = set(to_apply) | set(drifted)
     steps = [s for s in all_steps if s.section == "verify" or s.rel_file in run_set]
@@ -507,7 +502,9 @@ def _preflight_bundle(
         duplicate_notes=gate.duplicate_notes,
         warnings=gate.warnings,
         needs=needs_report,
-        failed_record=None if resume or full else failed_record,
+        # --full on staging or DEV is for a restored database, where the failed run never happened. Production always
+        # runs every step, so --full changes nothing there and must not drop the record either.
+        failed_record=None if full and env != "prod" else failed_record,
         proof_refusal=proof_refusal,
     )
 
@@ -535,8 +532,8 @@ def _staging_refusal(
                 f"their list in release.json) and run it on staging once more, or re-run staging with --full if every step "
                 f"can run twice{override}")
     if "missing execution plan" in mismatches and "executionPlan" in staging_state:
-        return (f"{text}; staging finished a failed run whose steps were moved in between: re-run staging with --full if "
-                f"every step can run twice{override}")
+        return (f"{text}; the order staging ran the steps in is not proven (a failed run whose steps were moved in between, "
+                f"or an older record that Git cannot complete): re-run staging with --full if every step can run twice{override}")
     return f"{text}; run it on staging once more{override}"
 
 

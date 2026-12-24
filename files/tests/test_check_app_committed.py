@@ -38,6 +38,32 @@ class CheckAppCommittedTests(unittest.TestCase):
                                 capture_output=True, stdin=subprocess.DEVNULL, check=False)
         return result.returncode, result.stderr.decode("utf-8")
 
+    def test_a_copy_outside_the_apps_folder_is_not_checked(self) -> None:
+        # release run imports a copy it made from a commit, below scratch/.
+        copy = self.root / "scratch/release-run-1/100"
+        copy.mkdir(parents=True)
+        self._commit()
+        (copy / "application.apx").write_text("app\n", encoding="utf-8")
+        self.app = copy
+        self.assertEqual(self._run("--env", "prod"), (0, ""))
+
+    def test_a_file_git_ignores_is_not_committed_either(self) -> None:
+        # The template ignores dist/; the import takes the folder as it is, so production got a file Git never saw.
+        (self.root / ".gitignore").write_text("apex-team-export.json\n**/deployments/default.json\ndist/\n",
+                                              encoding="utf-8", newline="\n")
+        self._commit()
+        for name in ("apex-team-export.json", "deployments/default.json"):
+            (self.app / name).parent.mkdir(exist_ok=True)
+            (self.app / name).write_text("{}", encoding="utf-8")
+        self.assertEqual(self._run("--env", "prod"), (0, ""), "export writes these two; they are not part of the app")
+        bundle = self.app / "static-files/dist/bundle.js"
+        bundle.parent.mkdir(parents=True)
+        bundle.write_text("x", encoding="utf-8")
+        code, err = self._run("--env", "prod")
+        self.assertEqual(code, 2)
+        self.assertIn("static-files/dist", err)
+        self.assertEqual(self._run("--env", "staging")[0], 0)
+
     def test_committed_source_passes_and_files_outside_the_app_do_not_matter(self) -> None:
         self._commit()
         (self.root / "notes.txt").write_text("x", encoding="utf-8")
@@ -70,10 +96,17 @@ class CheckAppCommittedTests(unittest.TestCase):
                 self.assertEqual(code, 0)
                 self.assertIn("WARNING: 1 file(s) of apps/APP_CODE/100 are not committed", err)
 
-    def test_a_folder_outside_git_is_a_note(self) -> None:
-        code, err = self._run("--env", "prod")
-        self.assertEqual(code, 0)
-        self.assertIn("NOTE: Git cannot tell whether apps/APP_CODE/100 is committed", err)
+    def test_production_is_refused_when_git_cannot_tell_and_staging_gets_a_note(self) -> None:
+        # Outside a repository first, then with an index Git cannot read.
+        for prepare in (lambda: None, lambda: (self._commit(), (self.root / ".git/index").write_bytes(b"broken"))):
+            prepare()
+            code, err = self._run("--env", "prod")
+            self.assertEqual(code, 2)
+            self.assertIn("deploy error: Git cannot tell whether apps/APP_CODE/100 is committed", err)
+            for arguments in (("--env", "staging"), ("--env", "prod", "--warn-only")):
+                code, err = self._run(*arguments)
+                self.assertEqual(code, 0)
+                self.assertIn("NOTE: Git cannot tell whether apps/APP_CODE/100 is committed", err)
 
     def test_a_long_list_is_cut(self) -> None:
         self._commit()
