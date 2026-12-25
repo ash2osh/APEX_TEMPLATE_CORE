@@ -16,6 +16,8 @@ from typing import Any
 
 if sys.version_info >= (3, 11):
     import tomllib
+else:
+    tomllib = None
 
 CHOICES = ("chrome", "firefox", "both", "none")
 BEGIN_MARKER = "# BEGIN team-template browser MCP settings"

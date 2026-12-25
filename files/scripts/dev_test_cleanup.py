@@ -56,7 +56,12 @@ _PROJECT_DROP = re.compile(
 
 def _unquote_identifier(token: str) -> str:
     if len(token) >= 2 and token.startswith('"') and token.endswith('"'):
-        return token[1:-1].upper()
+        # The file is executed as written and Oracle keeps the case of a quoted name, so folding it here
+        # would check one object and then change another.
+        name = token[1:-1]
+        if name != name.upper():
+            raise ValueError(f"project cleanup quoted name must be written in upper case: {token}")
+        return name
     return token.upper()
 
 

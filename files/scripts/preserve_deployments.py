@@ -14,13 +14,13 @@ from pathlib import Path
 GENERATED_NAMES = frozenset({"default.json"})
 
 
-def preserve_deployments(existing_app: Path, staged_app: Path) -> None:
-    """Copy authored deployment files from `existing_app/deployments` into `staged_app/deployments`."""
+def validate_deployments(existing_app: Path) -> list[Path]:
+    """Return the entries of `existing_app/deployments`, refusing what an export cannot keep."""
     existing = existing_app / "deployments"
     if existing.is_symlink():
         raise ValueError(f"deployments directory must not be a symbolic link: {existing}")
     if not existing.is_dir():
-        return
+        return []
 
     entries = sorted(existing.iterdir(), key=lambda path: path.name)
     for source in entries:
@@ -28,7 +28,12 @@ def preserve_deployments(existing_app: Path, staged_app: Path) -> None:
             raise ValueError(f"deployment descriptor must not be a symbolic link: {source}")
         if source.is_dir():
             raise ValueError(f"deployments/ subfolders are not kept by an export; move {source} out first")
+    return entries
 
+
+def preserve_deployments(existing_app: Path, staged_app: Path) -> None:
+    """Copy authored deployment files from `existing_app/deployments` into `staged_app/deployments`."""
+    entries = validate_deployments(existing_app)
     staged = staged_app / "deployments"
     for source in entries:
         if source.name in GENERATED_NAMES or not source.is_file():

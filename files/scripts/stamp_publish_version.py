@@ -20,6 +20,13 @@ DEFAULT_VERSION = "Release 1.0"
 DEVELOPER_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,29}$")
 VERSION_LINE = re.compile(r"^    version: (.*)$", re.MULTILINE)
 NAME_LINE = re.compile(r"^    name: .*$", re.MULTILINE)
+# A ``` fence opens only where it starts a line or a property value, never inside a quoted value or comment.
+# As in the APEXlang grammar: /* */ comments may precede the key, and the key is a quoted or unquoted identifier.
+FENCE_OPEN = re.compile(
+    r"""[ \t]*(?:/\*(?:[^*]|\*(?!/))*\*/[ \t]*)*"""
+    r"""(?:(?!//|/\*)(?:"(?:\\.|[^"\\])*"|[^{}" \t]+)[ \t]*:[ \t]*)?```"""
+)
+FENCE = re.compile(r"(?<!\\)```")
 PUBLISH_TAG = re.compile(r"\s*\[([A-Z][A-Z0-9_]*)-(\d{4}-\d{2}-\d{2})r(\d{3,})\]$")
 # apex_applications.version is VARCHAR2(255).
 MAX_VERSION_BYTES = 255
@@ -80,17 +87,18 @@ def iter_unfenced_lines(source: str):
     """Yield (start_offset, end_offset, line_without_newline) for lines outside ``` fences."""
     fenced = False
     offset = 0
-    for chunk in source.splitlines(keepends=True):
-        body = chunk.rstrip("\r\n")
+    # Only "\n" ends a line: str.splitlines also splits on characters that are legal inside a value.
+    for chunk in source.split("\n"):
+        body = chunk.rstrip("\r")
         start = offset
         end = offset + len(body)
-        offset += len(chunk)
-        fence_count = len(re.findall(r"(?<!\\)```", body))
+        offset += len(chunk) + 1
         if fenced:
-            if fence_count % 2 == 1:
+            if len(FENCE.findall(body)) % 2 == 1:
                 fenced = False
             continue
-        if fence_count % 2 == 1:
+        opened = FENCE_OPEN.match(body)
+        if opened is not None and len(FENCE.findall(body, opened.end())) % 2 == 0:
             fenced = True
             continue
         yield start, end, body

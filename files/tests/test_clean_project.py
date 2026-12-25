@@ -230,9 +230,13 @@ class CleanProjectTests(unittest.TestCase):
         self.assertEqual(2, code, output)
 
         # Original template repo (origin == manifest upstream) refused even with lock.
-        manifest["upstream"] = str(self.template)
+        # An https pair, as production uses: a local path is stored with escaped backslashes in .git/config on
+        # Windows. The refusal comes before any fetch, so nothing goes on the network.
+        manifest["upstream"] = "https://example.invalid/template.git"
         self.write(self.project, {"template-manifest.json": _json.dumps(manifest)})
         self.commit(self.project, "orig template")
+        remotes = self.git(self.project, "remote").split()
+        self.git(self.project, "remote", "set-url" if "origin" in remotes else "add", "origin", manifest["upstream"])
         code, output = self.run_clean()
         self.assertEqual(2, code, output)
         self.assertIn("original template", output)

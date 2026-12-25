@@ -525,6 +525,7 @@ class ResetBlockTests(unittest.TestCase):
             "DEFINE lifecycle_user_hex = 41\nSELECT &&page FROM dual;\n-- &single is not defined\n"
         ))
 
+    @unittest.skipIf(os.name == "nt", "persistent sessions use POSIX named pipes; Windows runs one SQLcl per script")
     def test_send_converts_broken_pipe_to_process_ended(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             run_dir = Path(temporary)

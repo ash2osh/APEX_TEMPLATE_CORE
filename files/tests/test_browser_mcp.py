@@ -447,6 +447,16 @@ class BrowserMcpTests(unittest.TestCase):
             self.assertIn("Removed ", text)
             self.assertNotIn("Updated ", text)
 
+    def test_codex_validation_runs_without_tomllib_on_any_python(self) -> None:
+        """Python 3.10 has no tomllib: the module must fall back to tomli, or skip the parse."""
+        with patch.object(sys, "version_info", (3, 10, 0, "final", 0)):
+            spec = importlib.util.spec_from_file_location("browser_mcp_no_tomllib_test", SCRIPT)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        self.assertIsNone(module.tomllib)
+        with patch.dict(sys.modules, {"tomli": None}):
+            module.validate_codex_config(Path("config.toml"), "[unclosed\n")
+
 
 if __name__ == "__main__":
     unittest.main()

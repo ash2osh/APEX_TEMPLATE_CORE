@@ -373,5 +373,57 @@ class FinishedStepTests(unittest.TestCase):
             self.assertNotIn("l_take", guard)
 
 
+class ShortStartDirectiveTests(unittest.TestCase):
+    """STA and STAR are commands only where SQLcl starts a new command; inside a statement they are names."""
+
+    NAMES = (
+        "CREATE TABLE t (\n  id NUMBER,\n  star NUMBER(1)\n);\n",
+        "CREATE TABLE t (\r\n  id NUMBER,\r\n  sta VARCHAR2(10),\r\n  star NUMBER\r\n);\r\n",
+        "SELECT id,\n  star rating\nFROM t;\n",
+        "BEGIN\n  UPDATE t SET\n  star = 1;\nEND;\n/\n",
+        "DECLARE\n  sta NUMBER;\nBEGIN\n  sta := 1;\nEND;\n/\n",
+    )
+    COMMANDS = (
+        "star file.sql\n",
+        "sta file.sql\n",
+        "  STAR file.sql\n",
+        "CREATE TABLE t (id NUMBER);\nstar file.sql\n",
+        "BEGIN NULL; END;\n/\nsta file.sql\n",
+        "-- note\n/* note */\nsta file.sql\n",
+        "CREATE TABLE t (id NUMBER);\nstart file.sql\n",
+    )
+
+    def test_column_and_variable_names_are_accepted(self) -> None:
+        for includes_allowed in (False, True):
+            for sql in self.NAMES:
+                with self.subTest(sql=sql, includes_allowed=includes_allowed):
+                    step = _step("ddl")
+                    release._check_bundle_contents(
+                        [step], [], step_texts={step.rel_file: sql}, includes_allowed=includes_allowed)
+
+    def test_short_script_commands_are_still_refused(self) -> None:
+        for includes_allowed in (False, True):
+            for sql in self.COMMANDS:
+                with self.subTest(sql=sql, includes_allowed=includes_allowed):
+                    step = _step("ddl")
+                    with self.assertRaises(release.ReleaseError) as caught:
+                        release._check_bundle_contents(
+                            [step], [], step_texts={step.rel_file: sql}, includes_allowed=includes_allowed)
+                    self.assertIn("cannot be included" if includes_allowed else "nested SQLcl", str(caught.exception))
+
+    def test_a_file_the_splitter_cannot_read_is_refused_under_its_own_name(self) -> None:
+        from scripts.release_manifest import _scan_sql_text
+
+        sql = "CREATE TABLE t (\n  star NUMBER,\n@x\n);\n"
+        _scan_sql_text(sql)
+        step = _step("ddl")
+        for includes_allowed in (False, True):
+            with self.subTest(includes_allowed=includes_allowed), self.assertRaises(release.ReleaseError) as caught:
+                release._check_bundle_contents(
+                    [step], [], step_texts={step.rel_file: sql}, includes_allowed=includes_allowed)
+            self.assertIn(step.rel_file, str(caught.exception))
+            self.assertNotIn("release file line", str(caught.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

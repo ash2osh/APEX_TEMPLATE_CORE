@@ -235,5 +235,18 @@ class SchemaNormalizationTests(unittest.TestCase):
         )
 
 
+class IdentityStartValueTests(unittest.TestCase):
+    def test_every_form_of_the_start_value_is_dropped(self) -> None:
+        from scripts.schema_normalization import _normalize_identity_options
+
+        expected = _normalize_identity_options("INCREMENT BY: -1")
+        self.assertIn("SYMBOL:-", expected)
+        for start in ("5", ": 5", ": -5", "-5", "+5", ": +5", "LIMIT VALUE", ": LIMIT VALUE"):
+            for options in (f"START WITH {start}, INCREMENT BY: -1", f"START WITH{'' if start[0] == ':' else ' '}{start} INCREMENT BY: -1"):
+                with self.subTest(options=options):
+                    normalized = _normalize_identity_options(options)
+                    self.assertEqual(tuple(item for item in normalized if item != "SYMBOL:,"), expected)
+
+
 if __name__ == "__main__":
     unittest.main()

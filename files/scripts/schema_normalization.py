@@ -269,18 +269,15 @@ def _strip_start_with(tokens: list[_Token]) -> list[_Token]:
             and tokens[index + 1].kind == "WORD"
             and tokens[index + 1].value == "WITH"
         ):
-            if index + 3 < len(tokens) and (
-                (tokens[index + 2].kind == "SYMBOL" and tokens[index + 2].value in {":", "+", "-"})
-                or (
-                    tokens[index + 2].kind == "WORD"
-                    and tokens[index + 2].value == "LIMIT"
-                    and tokens[index + 3].kind == "WORD"
-                    and tokens[index + 3].value == "VALUE"
-                )
-            ):
-                index += 4
+            # An optional ':' (identity options), then an optional sign, then the value or LIMIT VALUE.
+            index += 2
+            for symbols in ({":"}, {"+", "-"}):
+                if index < len(tokens) and tokens[index].kind == "SYMBOL" and tokens[index].value in symbols:
+                    index += 1
+            if [(token.kind, token.value) for token in tokens[index:index + 2]] == [("WORD", "LIMIT"), ("WORD", "VALUE")]:
+                index += 2
             else:
-                index += 3
+                index += 1
         else:
             filtered.append(tokens[index])
             index += 1

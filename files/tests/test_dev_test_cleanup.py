@@ -655,5 +655,34 @@ class TestProjectCleanupContract(unittest.TestCase):
             )
 
 
+class QuotedIdentifierTests(unittest.TestCase):
+    """Oracle keeps the case of a quoted name, and the file is executed as written."""
+
+    def _validate(self, sql: str) -> dict:
+        from scripts.dev_test_cleanup import _validate_project_cleanup_sql
+
+        return _validate_project_cleanup_sql(sql, "APP", {"DEVTEST_ID"}, {"ORDERS": "TABLE"})
+
+    def test_quoted_names_that_are_not_upper_case_are_refused(self) -> None:
+        for sql in (
+            'DELETE FROM "app"."ORDERS" WHERE ID = :DEVTEST_ID',
+            'DELETE FROM APP."orders" WHERE ID = :DEVTEST_ID',
+            'DELETE FROM "Orders" WHERE ID = :DEVTEST_ID',
+            'DROP TABLE "app".ORDERS',
+            'DROP TABLE "APP"."Orders"',
+        ):
+            with self.subTest(sql=sql), self.assertRaisesRegex(ValueError, "quoted name"):
+                self._validate(sql)
+
+    def test_upper_case_quoted_and_unquoted_names_are_accepted(self) -> None:
+        for sql in (
+            'DELETE FROM "APP"."ORDERS" WHERE id = :devtest_id',
+            "delete from app.orders where ID = :DEVTEST_ID",
+            'drop table "APP".orders',
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(("APP", "ORDERS"), (self._validate(sql)["owner"], self._validate(sql)["name"]))
+
+
 if __name__ == "__main__":
     unittest.main()
