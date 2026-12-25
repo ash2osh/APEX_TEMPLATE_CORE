@@ -335,7 +335,7 @@ class EnvironmentReportTextTests(unittest.TestCase):
                 {
                     "section": "network-aces",
                     "name": "api.example.com",
-                    "classification": "missing-in-target",
+                    "classification": "missing on target",
                     "source": {
                         "host": "api.example.com",
                         "principal": "APP_ROLE",
@@ -366,6 +366,7 @@ class EnvironmentReportTextTests(unittest.TestCase):
                     "container_id": "1",
                     "container_name": "PDB1",
                     "schema": target.schema,
+                    "current_schema": target.schema,
                     "edition": "ORA$BASE",
                 },
                 "sections": {},
@@ -384,7 +385,7 @@ class EnvironmentReportTextTests(unittest.TestCase):
         }
         code = compare_schema.main_compare_env(
             ["--from", "dev", "--to", "staging", "--sections", "object-grants", "--format", "json"],
-            env=env,
+            environ=env,
             capture_environment_fn=fake_capture,
         )
         self.assertEqual(code, 2)

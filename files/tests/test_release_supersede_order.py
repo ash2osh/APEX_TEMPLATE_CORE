@@ -648,7 +648,7 @@ class SupersedeOrderTests(unittest.TestCase):
         self.assertIn('"supersedes": [{"bundle": "rel-v1", "file": "02-code/b.sql"}]', err)
 
     def test_collect_preserves_supersedes_and_superseded_by_links(self) -> None:
-        state = self._make_state()
+        state = self._read_state()
         state["envs"]["dev"]["objects"]["PACKAGE BODY:PKG_B"] = {"source": tr.DEV_PKG_SOURCE.replace("ORDERS_PKG", "PKG_B")}
         self._write_state(state)
         self._bundle("rel-old", [PKG_B])
@@ -669,7 +669,7 @@ class SupersedeOrderTests(unittest.TestCase):
         self.assertEqual(updated["code"][0]["supersededBy"], {"bundle": "rel-new", "file": "02-code/b.sql"})
 
     def test_adopt_skips_superseded_code_step(self) -> None:
-        state = self._make_state()
+        state = self._read_state()
         pkg_src = tr.DEV_PKG_SOURCE.replace("ORDERS_PKG", "PKG_B")
         state["envs"]["dev"]["objects"]["PACKAGE BODY:PKG_B"] = {"source": pkg_src}
         state["envs"]["staging"]["objects"]["PACKAGE BODY:PKG_B"] = {"source": pkg_src}

@@ -513,7 +513,7 @@ class TestProjectCleanupContract(unittest.TestCase):
         })
         for sql in (
             "DROP TABLE DT_0123456789AB_OTHER",
-            "DROP TABLE DEMO.DT_0123456789AB_ITEMS",
+            "DROP TABLE OTHER.DT_0123456789AB_ITEMS",
             "DROP TABLE DT_0123456789AB_ITEMS CASCADE CONSTRAINTS",
             "DROP USER DEMO CASCADE",
         ):

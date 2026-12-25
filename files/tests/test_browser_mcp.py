@@ -435,6 +435,7 @@ class BrowserMcpTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, capture_output=True)
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 self.assertEqual(browser_mcp.setup(repo, "chrome"), 0)

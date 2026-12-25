@@ -129,13 +129,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         project_root = Path(run_git(args.project_root, "rev-parse", "--show-toplevel").strip()).resolve()
-        manifest = load_manifest(project_root)
-        if is_original_template(project_root, manifest):
-            raise UpgradeError("refusing to clean the original template repository")
         lock, lock_hash = read_lock_with_hash(project_root)
         if lock_hash is None:
             raise UpgradeError(f"there is no {LOCK_NAME}: run upgrade-template and commit its result first "
                                "(the template repository itself is never cleaned)")
+        manifest = load_manifest(project_root)
+        if is_original_template(project_root, manifest):
+            raise UpgradeError("refusing to clean the original template repository")
         check_project(project_root)
         source = _normalize_source(lock.get("upstream") or manifest["upstream"])
         with tempfile.TemporaryDirectory(prefix="apex-template-") as temporary:

@@ -199,14 +199,20 @@ class CleanProjectTests(unittest.TestCase):
     def test_refuses_original_template_repo_even_with_lock_and_rejects_credentialed_manifest_upstream(self) -> None:
         import json as _json
 
-        # Relative upstream in lock works via _normalize_source.
+        # Relative upstream in lock works via _normalize_source (resolved against cwd).
+        import os
         rel_upstream = "../template"
         self.write(self.project, {".template-lock.json": _json.dumps({
             "schemaVersion": 1, "upstream": rel_upstream,
             "commit": self.git(self.template, "rev-parse", "HEAD"),
             "templateRef": "main", "files": {"scripts/team.sh": "0" * 64}})})
         self.commit(self.project, "rel upstream")
-        code, output = self.run_clean()
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(self.project)
+            code, output = self.run_clean()
+        finally:
+            os.chdir(prev_cwd)
         self.assertEqual(0, code, output)
 
         # Credentialed manifest upstream when lock omits upstream is rejected.
