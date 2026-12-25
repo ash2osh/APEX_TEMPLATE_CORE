@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 
 from scripts import compare_schema
 from scripts.schema_catalog import ObjectDefinition, ObjectKey, SchemaInventory, SchemaSnapshot
@@ -384,11 +385,12 @@ class EnvironmentReportTextTests(unittest.TestCase):
             "TABLES_PREFIXES": "XX_",
             "CODE_PREFIXES": "PKG_",
         }
-        code = compare_schema.main_compare_env(
-            ["--from", "dev", "--to", "staging", "--section", "object-grants", "--format", "json"],
-            environ=env,
-            capture_environment_fn=fake_capture,
-        )
+        with mock.patch.object(compare_schema, "require_sqlcl_26_3", return_value=None):
+            code = compare_schema.main_compare_env(
+                ["--from", "dev", "--to", "staging", "--section", "object-grants", "--format", "json"],
+                environ=env,
+                capture_environment_fn=fake_capture,
+            )
         self.assertEqual(code, 2)
         dba_calls = [kw for is_dba, kw in calls if is_dba]
         self.assertEqual(len(dba_calls), 1)
