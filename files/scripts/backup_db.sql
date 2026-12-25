@@ -47,6 +47,8 @@ BEGIN
   DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'SQLTERMINATOR', TRUE);
   DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'SEGMENT_ATTRIBUTES', FALSE);
   DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'STORAGE', FALSE);
+  -- SEGMENT_ATTRIBUTES does not reach a materialized view.
+  DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'TABLESPACE', FALSE, 'MATERIALIZED_VIEW');
 END;
 /
 
@@ -64,15 +66,17 @@ BEGIN
       FROM all_objects
       WHERE owner = UPPER('&&target_schema')
         AND (
-          (LOWER('&&object_scope') = 'tables' AND object_type = 'TABLE')
+          (LOWER('&&object_scope') = 'tables' AND object_type IN ('TABLE', 'MATERIALIZED VIEW'))
           OR
           (LOWER('&&object_scope') = 'code' AND object_type IN (
-            'VIEW', 'PACKAGE', 'PACKAGE BODY', 'PROCEDURE', 'FUNCTION', 'TRIGGER', 'SYNONYM'
+            'VIEW', 'PACKAGE', 'PACKAGE BODY', 'PROCEDURE', 'FUNCTION', 'TRIGGER', 'SYNONYM', 'TYPE', 'TYPE BODY'
           ))
         )
         -- A table dropped without PURGE, and any trigger it dragged with it,
         -- stays here as BIN$<base64>==$0. Those are not project objects.
         AND object_name NOT LIKE 'BIN$%'
+        -- A type that Oracle made for a query or a package (SYSTP<base64>==) is not mirrored either.
+        AND object_name NOT LIKE 'SYSTP%=='
         AND (
           '&&object_prefixes' IN ('*', '%')
           OR EXISTS (
@@ -85,7 +89,7 @@ BEGIN
             WHERE INSTR(all_objects.object_name, configured_prefixes.object_prefix) = 1
           )
         )
-      -- Table-owned triggers and sequences are exported by the tables scope, so
+      -- Table-owned triggers, indexes and sequences are exported by the tables scope, so
       -- their names are checked here by the same predicates as their exports.
       UNION ALL
       SELECT t.trigger_name
@@ -107,6 +111,36 @@ BEGIN
             ) configured_prefixes
             WHERE INSTR(t.table_name, configured_prefixes.object_prefix) = 1
                OR INSTR(t.trigger_name, configured_prefixes.object_prefix) = 1
+          )
+        )
+      UNION ALL
+      SELECT i.index_name
+      FROM all_indexes i
+      WHERE LOWER('&&object_scope') = 'tables'
+        AND i.owner = UPPER('&&target_schema')
+        AND i.dropped = 'NO'
+        AND i.generated = 'N'
+        AND i.secondary = 'N'
+        AND i.index_type NOT IN ('LOB', 'IOT - TOP', 'VECTOR')
+        AND i.index_name NOT LIKE 'BIN$%'
+        AND i.index_name NOT LIKE 'SYS\_FK%$' ESCAPE '\'
+        AND i.index_name NOT LIKE 'I\_SNAP$\_%' ESCAPE '\'
+        AND i.index_name NOT LIKE 'I\_MLOG$\_%' ESCAPE '\'
+        AND NOT EXISTS (
+          SELECT 1 FROM all_constraints c
+          WHERE c.owner = i.table_owner AND c.table_name = i.table_name AND c.index_name = i.index_name
+        )
+        AND (
+          '&&object_prefixes' IN ('*', '%')
+          OR EXISTS (
+            SELECT 1
+            FROM (
+              SELECT REGEXP_SUBSTR('&&object_prefixes', '[^,]+', 1, LEVEL) object_prefix
+              FROM dual
+              CONNECT BY LEVEL <= REGEXP_COUNT('&&object_prefixes', ',') + 1
+            ) configured_prefixes
+            WHERE INSTR(i.table_name, configured_prefixes.object_prefix) = 1
+               OR INSTR(i.index_name, configured_prefixes.object_prefix) = 1
           )
         )
       UNION ALL
@@ -160,15 +194,24 @@ END;
 -- an empty driver and an empty mirror. Keep CHR(59).
 SPOOL scripts/_backup_db_driver_&&object_scope..sql
 
+-- Left out: the overflow segment of an index-organized table (GET_DDL fails on it), the tables Oracle keeps for a
+-- text or vector index, and the storage of a materialized view, whose own file is in materialized_views/.
 SELECT 'SPOOL database/&&spool_schema/tables/' || REPLACE(table_name, '$', '-S-') || '.sql'
        || CHR(10) || 'SELECT DBMS_METADATA.GET_DDL(''TABLE'', ''' || table_name
        || ''', ''&&target_schema'') FROM DUAL' || CHR(59)
        || CHR(10) || 'SPOOL OFF'
-FROM all_tables tables_to_export
+FROM all_tables t
 WHERE LOWER('&&object_scope') = 'tables'
-  AND tables_to_export.owner = UPPER('&&target_schema')
-  AND tables_to_export.dropped = 'NO'
-  AND tables_to_export.table_name NOT LIKE 'BIN$%'
+  AND t.owner = UPPER('&&target_schema')
+  AND t.dropped = 'NO'
+  AND t.secondary = 'N'
+  AND NVL(t.iot_type, 'IOT') = 'IOT'
+  AND t.table_name NOT LIKE 'BIN$%'
+  AND t.table_name NOT LIKE 'VECTOR$%$%$%'
+  AND NOT EXISTS (
+    SELECT 1 FROM all_mviews m
+    WHERE m.owner = t.owner AND m.container_name = t.table_name AND m.build_mode <> 'PREBUILT'
+  )
   AND (
     '&&object_prefixes' IN ('*', '%')
     OR EXISTS (
@@ -178,10 +221,73 @@ WHERE LOWER('&&object_scope') = 'tables'
         FROM dual
         CONNECT BY LEVEL <= REGEXP_COUNT('&&object_prefixes', ',') + 1
       ) configured_prefixes
-      WHERE INSTR(tables_to_export.table_name, configured_prefixes.object_prefix) = 1
+      WHERE INSTR(t.table_name, configured_prefixes.object_prefix) = 1
     )
   )
 ORDER BY table_name;
+
+-- An index that a constraint uses is part of its table's file, also when it has a name of its own. An index is taken
+-- when its table or its own name matches the prefixes. GET_DDL shows an invisible index as a visible one, so that is
+-- added; it shows a vector index as a plain index, so vector indexes are left out and named on the console.
+SELECT 'SPOOL database/&&spool_schema/indexes/' || REPLACE(i.index_name, '$', '-S-') || '.sql'
+       || CHR(10) || 'SELECT DBMS_METADATA.GET_DDL(''INDEX'', ''' || i.index_name || ''', ''&&target_schema'')'
+       || CASE WHEN i.visibility = 'INVISIBLE' THEN
+            ' || CHR(10) || ''  ALTER INDEX "' || i.owner || '"."' || i.index_name || '" INVISIBLE'' || CHR(59)'
+          END
+       || ' FROM DUAL' || CHR(59)
+       || CHR(10) || 'SPOOL OFF'
+FROM all_indexes i
+WHERE LOWER('&&object_scope') = 'tables'
+  AND i.owner = UPPER('&&target_schema')
+  AND i.dropped = 'NO'
+  AND i.generated = 'N'
+  AND i.secondary = 'N'
+  AND i.index_type NOT IN ('LOB', 'IOT - TOP', 'VECTOR')
+  AND i.index_name NOT LIKE 'BIN$%'
+  AND i.index_name NOT LIKE 'SYS\_FK%$' ESCAPE '\'
+  AND i.index_name NOT LIKE 'I\_SNAP$\_%' ESCAPE '\'
+  AND i.index_name NOT LIKE 'I\_MLOG$\_%' ESCAPE '\'
+  AND NOT EXISTS (
+    SELECT 1 FROM all_constraints c
+    WHERE c.owner = i.table_owner AND c.table_name = i.table_name AND c.index_name = i.index_name
+  )
+  AND (
+    '&&object_prefixes' IN ('*', '%')
+    OR EXISTS (
+      SELECT 1
+      FROM (
+        SELECT REGEXP_SUBSTR('&&object_prefixes', '[^,]+', 1, LEVEL) object_prefix
+        FROM dual
+        CONNECT BY LEVEL <= REGEXP_COUNT('&&object_prefixes', ',') + 1
+      ) configured_prefixes
+      WHERE INSTR(i.table_name, configured_prefixes.object_prefix) = 1
+         OR INSTR(i.index_name, configured_prefixes.object_prefix) = 1
+    )
+  )
+ORDER BY i.index_name;
+
+-- SEGMENT CREATION is removed: it turns from DEFERRED to IMMEDIATE with the first refresh. The semicolon goes behind a
+-- last line comment, as for the views below.
+SELECT 'SPOOL database/&&spool_schema/materialized_views/' || REPLACE(m.mview_name, '$', '-S-') || '.sql'
+       || CHR(10) || 'SELECT REGEXP_REPLACE(REGEXP_REPLACE(DBMS_METADATA.GET_DDL(''MATERIALIZED_VIEW'', ''' || m.mview_name
+       || ''', ''&&target_schema''), ''[[:space:]]+SEGMENT CREATION (IMMEDIATE|DEFERRED)'', ''''), ''(--[^'' || CHR(10) || '']*)'' || CHR(59) || ''[[:space:]]*$'', ''\1'' || CHR(10) || CHR(59)) FROM DUAL' || CHR(59)
+       || CHR(10) || 'SPOOL OFF'
+FROM all_mviews m
+WHERE LOWER('&&object_scope') = 'tables'
+  AND m.owner = UPPER('&&target_schema')
+  AND (
+    '&&object_prefixes' IN ('*', '%')
+    OR EXISTS (
+      SELECT 1
+      FROM (
+        SELECT REGEXP_SUBSTR('&&object_prefixes', '[^,]+', 1, LEVEL) object_prefix
+        FROM dual
+        CONNECT BY LEVEL <= REGEXP_COUNT('&&object_prefixes', ',') + 1
+      ) configured_prefixes
+      WHERE INSTR(m.mview_name, configured_prefixes.object_prefix) = 1
+    )
+  )
+ORDER BY m.mview_name;
 
 -- Table-owned triggers: a trigger on a table of this schema, whose table or
 -- trigger name matches the tables prefixes. Triggers on views, schema or
@@ -315,6 +421,73 @@ WHERE LOWER('&&object_scope') = 'code'
   AND objects_to_export.owner = UPPER('&&target_schema')
   AND objects_to_export.object_type = 'PACKAGE BODY'
   AND objects_to_export.object_name NOT LIKE 'BIN$%'
+  AND (
+    '&&object_prefixes' IN ('*', '%')
+    OR EXISTS (
+      SELECT 1
+      FROM (
+        SELECT REGEXP_SUBSTR('&&object_prefixes', '[^,]+', 1, LEVEL) object_prefix
+        FROM dual
+        CONNECT BY LEVEL <= REGEXP_COUNT('&&object_prefixes', ',') + 1
+      ) configured_prefixes
+      WHERE INSTR(objects_to_export.object_name, configured_prefixes.object_prefix) = 1
+    )
+  )
+ORDER BY object_name;
+
+-- ALL_OBJECTS has a row for every version of an altered type; the current one has no subobject name. GET_DDL prints the
+-- ALTER TYPE statements of such a type without a '/' between them.
+SELECT 'SPOOL database/&&spool_schema/types/' || REPLACE(object_name, '$', '-S-') || '_SPEC.sql'
+       || CHR(10) || CASE WHEN EXISTS (
+            SELECT 1 FROM all_source long_line
+            WHERE long_line.owner = objects_to_export.owner AND long_line.name = objects_to_export.object_name
+              AND long_line.type = 'TYPE' AND LENGTHB(long_line.text) = 4000
+          ) THEN '@scripts/backup_db_long_lines.sql TYPE_SPEC ' || object_name
+          ELSE 'SELECT REPLACE(DBMS_METADATA.GET_DDL(''TYPE_SPEC'', ''' || object_name
+       || ''', ''&&target_schema''), CHR(10) || '' ALTER TYPE "' || owner || '"."' || object_name
+       || '" '', CHR(10) || ''/'' || CHR(10) || ''ALTER TYPE "' || owner || '"."' || object_name || '" '') FROM DUAL' || CHR(59) END
+       || CHR(10) || 'SPOOL OFF'
+FROM all_objects objects_to_export
+WHERE LOWER('&&object_scope') = 'code'
+  AND objects_to_export.owner = UPPER('&&target_schema')
+  AND objects_to_export.object_type = 'TYPE'
+  AND objects_to_export.subobject_name IS NULL
+  AND objects_to_export.generated = 'N'
+  AND objects_to_export.object_name NOT LIKE 'BIN$%'
+  AND objects_to_export.object_name NOT LIKE 'SYS\_PLSQL\_%' ESCAPE '\'
+  AND objects_to_export.object_name NOT LIKE 'SYSTP%=='
+  AND (
+    '&&object_prefixes' IN ('*', '%')
+    OR EXISTS (
+      SELECT 1
+      FROM (
+        SELECT REGEXP_SUBSTR('&&object_prefixes', '[^,]+', 1, LEVEL) object_prefix
+        FROM dual
+        CONNECT BY LEVEL <= REGEXP_COUNT('&&object_prefixes', ',') + 1
+      ) configured_prefixes
+      WHERE INSTR(objects_to_export.object_name, configured_prefixes.object_prefix) = 1
+    )
+  )
+ORDER BY object_name;
+
+SELECT 'SPOOL database/&&spool_schema/types/' || REPLACE(object_name, '$', '-S-') || '_BODY.sql'
+       || CHR(10) || CASE WHEN EXISTS (
+            SELECT 1 FROM all_source long_line
+            WHERE long_line.owner = objects_to_export.owner AND long_line.name = objects_to_export.object_name
+              AND long_line.type = 'TYPE BODY' AND LENGTHB(long_line.text) = 4000
+          ) THEN '@scripts/backup_db_long_lines.sql TYPE_BODY ' || object_name
+          ELSE 'SELECT DBMS_METADATA.GET_DDL(''TYPE_BODY'', ''' || object_name
+       || ''', ''&&target_schema'') FROM DUAL' || CHR(59) END
+       || CHR(10) || 'SPOOL OFF'
+FROM all_objects objects_to_export
+WHERE LOWER('&&object_scope') = 'code'
+  AND objects_to_export.owner = UPPER('&&target_schema')
+  AND objects_to_export.object_type = 'TYPE BODY'
+  AND objects_to_export.subobject_name IS NULL
+  AND objects_to_export.generated = 'N'
+  AND objects_to_export.object_name NOT LIKE 'BIN$%'
+  AND objects_to_export.object_name NOT LIKE 'SYS\_PLSQL\_%' ESCAPE '\'
+  AND objects_to_export.object_name NOT LIKE 'SYSTP%=='
   AND (
     '&&object_prefixes' IN ('*', '%')
     OR EXISTS (
@@ -502,7 +675,14 @@ FROM (
   FROM all_tables t
   WHERE t.owner = UPPER('&&target_schema')
     AND t.dropped = 'NO'
+    AND t.secondary = 'N'
+    AND NVL(t.iot_type, 'IOT') = 'IOT'
     AND t.table_name NOT LIKE 'BIN$%'
+    AND t.table_name NOT LIKE 'VECTOR$%$%$%'
+    AND NOT EXISTS (
+      SELECT 1 FROM all_mviews m
+      WHERE m.owner = t.owner AND m.container_name = t.table_name AND m.build_mode <> 'PREBUILT'
+    )
     AND (
       '&&object_prefixes' IN ('*', '%')
       OR EXISTS (
@@ -513,6 +693,51 @@ FROM (
           CONNECT BY LEVEL <= REGEXP_COUNT('&&object_prefixes', ',') + 1
         ) configured_prefixes
         WHERE INSTR(t.table_name, configured_prefixes.object_prefix) = 1
+      )
+    )
+  UNION ALL
+  SELECT 'INDEX', 'tables', COUNT(*)
+  FROM all_indexes i
+  WHERE i.owner = UPPER('&&target_schema')
+    AND i.dropped = 'NO'
+    AND i.generated = 'N'
+    AND i.secondary = 'N'
+    AND i.index_type NOT IN ('LOB', 'IOT - TOP', 'VECTOR')
+    AND i.index_name NOT LIKE 'BIN$%'
+    AND i.index_name NOT LIKE 'SYS\_FK%$' ESCAPE '\'
+    AND i.index_name NOT LIKE 'I\_SNAP$\_%' ESCAPE '\'
+    AND i.index_name NOT LIKE 'I\_MLOG$\_%' ESCAPE '\'
+    AND NOT EXISTS (
+      SELECT 1 FROM all_constraints c
+      WHERE c.owner = i.table_owner AND c.table_name = i.table_name AND c.index_name = i.index_name
+    )
+    AND (
+      '&&object_prefixes' IN ('*', '%')
+      OR EXISTS (
+        SELECT 1
+        FROM (
+          SELECT REGEXP_SUBSTR('&&object_prefixes', '[^,]+', 1, LEVEL) object_prefix
+          FROM dual
+          CONNECT BY LEVEL <= REGEXP_COUNT('&&object_prefixes', ',') + 1
+        ) configured_prefixes
+        WHERE INSTR(i.table_name, configured_prefixes.object_prefix) = 1
+           OR INSTR(i.index_name, configured_prefixes.object_prefix) = 1
+      )
+    )
+  UNION ALL
+  SELECT 'MATERIALIZED VIEW', 'tables', COUNT(*)
+  FROM all_mviews m
+  WHERE m.owner = UPPER('&&target_schema')
+    AND (
+      '&&object_prefixes' IN ('*', '%')
+      OR EXISTS (
+        SELECT 1
+        FROM (
+          SELECT REGEXP_SUBSTR('&&object_prefixes', '[^,]+', 1, LEVEL) object_prefix
+          FROM dual
+          CONNECT BY LEVEL <= REGEXP_COUNT('&&object_prefixes', ',') + 1
+        ) configured_prefixes
+        WHERE INSTR(m.mview_name, configured_prefixes.object_prefix) = 1
       )
     )
   UNION ALL
@@ -668,6 +893,50 @@ FROM (
         )
     )
   UNION ALL
+  SELECT 'TYPE', 'code', COUNT(*)
+  FROM all_objects o
+  WHERE o.owner = UPPER('&&target_schema')
+    AND o.object_type = 'TYPE'
+    AND o.subobject_name IS NULL
+    AND o.generated = 'N'
+    AND o.object_name NOT LIKE 'BIN$%'
+    AND o.object_name NOT LIKE 'SYS\_PLSQL\_%' ESCAPE '\'
+    AND o.object_name NOT LIKE 'SYSTP%=='
+    AND (
+      '&&object_prefixes' IN ('*', '%')
+      OR EXISTS (
+        SELECT 1
+        FROM (
+          SELECT REGEXP_SUBSTR('&&object_prefixes', '[^,]+', 1, LEVEL) object_prefix
+          FROM dual
+          CONNECT BY LEVEL <= REGEXP_COUNT('&&object_prefixes', ',') + 1
+        ) configured_prefixes
+        WHERE INSTR(o.object_name, configured_prefixes.object_prefix) = 1
+      )
+    )
+  UNION ALL
+  SELECT 'TYPE BODY', 'code', COUNT(*)
+  FROM all_objects o
+  WHERE o.owner = UPPER('&&target_schema')
+    AND o.object_type = 'TYPE BODY'
+    AND o.subobject_name IS NULL
+    AND o.generated = 'N'
+    AND o.object_name NOT LIKE 'BIN$%'
+    AND o.object_name NOT LIKE 'SYS\_PLSQL\_%' ESCAPE '\'
+    AND o.object_name NOT LIKE 'SYSTP%=='
+    AND (
+      '&&object_prefixes' IN ('*', '%')
+      OR EXISTS (
+        SELECT 1
+        FROM (
+          SELECT REGEXP_SUBSTR('&&object_prefixes', '[^,]+', 1, LEVEL) object_prefix
+          FROM dual
+          CONNECT BY LEVEL <= REGEXP_COUNT('&&object_prefixes', ',') + 1
+        ) configured_prefixes
+        WHERE INSTR(o.object_name, configured_prefixes.object_prefix) = 1
+      )
+    )
+  UNION ALL
   SELECT 'VIEW', 'code', COUNT(*)
   FROM all_objects o
   WHERE o.owner = UPPER('&&target_schema')
@@ -691,40 +960,36 @@ ORDER BY object_type;
 SPOOL OFF
 
 -- ASHARIF 2026-12-24: name the objects this copy leaves out, so that nobody takes the mirror for the whole schema.
--- An index that a constraint or materialized view brings with it, and generated types, are not project objects.
 SELECT 'NOTE: not in this copy, ' || object_type || ' (' || COUNT(*) || '): '
        || LISTAGG(object_name, ', ' ON OVERFLOW TRUNCATE '...' WITH COUNT) WITHIN GROUP (ORDER BY object_name)
 FROM (
   SELECT o.object_type, o.object_name
   FROM all_objects o
-  WHERE o.owner = UPPER('&&target_schema')
-    AND (
-      (LOWER('&&object_scope') = 'code' AND o.object_type IN ('TYPE', 'TYPE BODY'))
-      OR (LOWER('&&object_scope') = 'tables' AND o.object_type IN ('MATERIALIZED VIEW'))
+  WHERE LOWER('&&object_scope') = 'code'
+    AND o.owner = UPPER('&&target_schema')
+    AND o.object_type IN (
+      'CHAIN', 'CLUSTER', 'DATABASE LINK', 'DIMENSION', 'DOMAIN', 'INDEXTYPE', 'JAVA SOURCE', 'JOB', 'LIBRARY',
+      'MLE ENVIRONMENT', 'MLE MODULE', 'OPERATOR', 'PROGRAM', 'PROPERTY GRAPH', 'QUEUE', 'SCHEDULE'
     )
+    AND o.subobject_name IS NULL
     AND o.generated = 'N'
+    AND o.secondary = 'N'
     AND o.object_name NOT LIKE 'BIN$%'
-    AND o.object_name NOT LIKE 'SYS\_PLSQL\_%' ESCAPE '\'
-    AND o.object_name NOT LIKE 'SYSTP%=='
   UNION ALL
-  SELECT 'INDEX', i.index_name
-  FROM all_indexes i
+  SELECT 'OBJECT TABLE', ot.table_name
+  FROM all_object_tables ot
   WHERE LOWER('&&object_scope') = 'tables'
-    AND i.owner = UPPER('&&target_schema')
-    AND i.index_type NOT IN ('LOB', 'IOT - TOP')
-    AND i.index_name NOT LIKE 'BIN$%'
-    AND NOT EXISTS (
-      SELECT 1 FROM all_objects g
-      WHERE g.owner = i.owner AND g.object_name = i.index_name AND g.object_type = 'INDEX' AND g.generated = 'Y'
-    )
-    AND NOT EXISTS (
-      SELECT 1 FROM all_constraints c
-      WHERE c.owner = i.table_owner AND c.table_name = i.table_name AND c.index_name = i.index_name
-    )
-    AND NOT EXISTS (
-      SELECT 1 FROM all_mviews m
-      WHERE m.owner = i.table_owner AND m.container_name = i.table_name AND i.index_name LIKE 'I\_SNAP$\_%' ESCAPE '\'
-    )
+    AND ot.owner = UPPER('&&target_schema')
+    AND ot.nested = 'NO'
+    AND ot.secondary = 'N'
+    AND ot.dropped = 'NO'
+  UNION ALL
+  SELECT 'VECTOR INDEX', vi.index_name
+  FROM all_indexes vi
+  WHERE LOWER('&&object_scope') = 'tables'
+    AND vi.owner = UPPER('&&target_schema')
+    AND vi.index_type = 'VECTOR'
+    AND vi.dropped = 'NO'
 )
 WHERE '&&object_prefixes' IN ('*', '%')
    OR EXISTS (

@@ -9,6 +9,7 @@ import os
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -2139,6 +2140,77 @@ class ReleaseBundleTests(unittest.TestCase):
         )
         self.assertEqual(code, 1)
         self.assertIn("ORA-20901", err)
+
+    @unittest.skipIf(os.name == "nt", "Windows runs one SQLcl per batch")
+    def test_steps_that_alternate_between_schemas_share_one_sqlcl_per_login(self) -> None:
+        """ASHARIF 2026-12-25: every schema switch used to start SQLcl again (200 steps took about six minutes)."""
+        gated = self.root / "gated_sql.py"
+        gated.write_text(
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            f"path = Path({str(self.state_file)!r})\n"
+            "def note(key, value):\n"
+            "    state = json.loads(path.read_text(encoding='utf-8')); state.setdefault(key, []).append(value)\n"
+            "    path.write_text(json.dumps(state), encoding='utf-8')\n"
+            "note('gatedStarts', sys.argv[sys.argv.index('-name') + 1])\n"
+            "step = None\n"
+            "for line in open(sys.argv[-1][1:], encoding='utf-8').read().splitlines():\n"
+            "    if line.startswith('ACCEPT ') and not sys.stdin.readline(): sys.exit(0)\n"
+            "    if line.startswith('PROMPT RELEASE_STEP_START:'): step = line.split(':', 1)[1]\n"
+            "    if line.startswith('CREATE TABLE broken'): print('ORA-00955: name is already used', flush=True); sys.exit(2)\n"
+            "    if line.startswith('PROMPT RELEASE_STEP_END:'): note('appliedSteps', step)\n"
+            "    if line.startswith('PROMPT '): print(line[7:], flush=True)\n",
+            encoding="utf-8",
+        )
+        fake = self.bin_dir / "sql"
+        fake.write_text(fake.read_text(encoding="utf-8").replace(
+            "set -euo pipefail\n",
+            f'set -euo pipefail\ncase "$*" in *release-session.sql*) exec "{sys.executable}" "{gated}" "$@";; esac\n', 1), encoding="utf-8")
+        multi_env = {
+            **BASE_ENV,
+            "STAGING_SCHEMA": "APP_DATA,APP_CODE", "STAGING_SQLCL_CONNECTION": "stg_data,stg_code", "STAGING_EXPECTED_USER": "APP_DATA,APP_CODE",
+            "CODE_SCHEMA": "APP_DATA,APP_CODE", "CODE_PREFIXES": "*,*", "CODE_SQLCL_CONNECTION": "dev_data,dev_code", "CODE_EXPECTED_USER": "APP_DATA,APP_CODE",
+        }
+        state = {"connMap": {"stg_data": "stg_data", "stg_code": "stg_code"}, "envs": {
+            login: {
+                "identity": {"session_user": schema, "current_schema": schema, "db_name": "STAGEDB", "db_unique_name": "STAGEDB_UNQ",
+                             "service_name": "stage_svc", "con_name": "STAGEPDB"},
+                "objects": {}, "beforeInvalids": [], "afterInvalids": [], "codeErrors": [],
+            } for login, schema in (("stg_data", "APP_DATA"), ("stg_code", "APP_CODE"))
+        }}
+        self.assertEqual(self._run_cli(["new", "zigzag", *NEW_ARGS], environ=multi_env)[0], 0)
+        bundle = self.root / "releases" / "zigzag"
+        files = [f"01-ddl/{number:03d}.sql" for number in range(1, 7)]
+        for number, rel in enumerate(files, 1):
+            (bundle / rel).write_text(f"CREATE TABLE t{number} (id NUMBER);\n", encoding="utf-8", newline="\n")
+        (bundle / "release.json").write_text(json.dumps({
+            "schemaVersion": 1, "slug": "zigzag", "status": "draft", "createdAt": "2026-12-25T00:00:00Z", "schemas": ["APP_DATA", "APP_CODE"],
+            "ddl": [{"schema": ("APP_CODE", "APP_DATA")[number % 2], "file": rel} for number, rel in enumerate(files, 1)],
+            "code": [], "ords": [], "verify": [], "apps": [], "forbiddenPatterns": [],
+        }), encoding="utf-8", newline="\n")
+        run = ["run", "zigzag", "--env", "staging", "--confirm-target", "STAGEDB_UNQ", "--skip-backup"]
+        multi_env["SQLCL_PERSISTENT_SESSIONS"] = "1"
+
+        # A step in the middle fails: the finished ones are recorded and the later ones did not run.
+        (bundle / files[3]).write_text("CREATE TABLE broken (id NUMBER);\n", encoding="utf-8", newline="\n")
+        self._write_state(state)
+        code, out, err = self._run_cli(run, environ=multi_env)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("ORA-00955", err)
+        self.assertEqual(files[:3], self._read_state()["appliedSteps"])
+        self.assertEqual(["stg_data", "stg_code"], self._read_state()["gatedStarts"])
+        partial = json.loads((bundle / "state" / "staging.partial.json").read_text(encoding="utf-8"))
+        self.assertEqual(files[:3], sorted(partial["steps"]))
+
+        # --resume runs the rest, again with one SQLcl per login that comes back.
+        (bundle / files[3]).write_text("CREATE TABLE t4 (id NUMBER);\n", encoding="utf-8", newline="\n")
+        self._write_state(state)
+        code, out, err = self._run_cli([*run, "--resume"], environ=multi_env)
+        self.assertEqual(code, 0, out + err)
+        applied = self._read_state()
+        self.assertEqual(files[3:], applied["appliedSteps"])
+        self.assertEqual(["stg_code"], applied["gatedStarts"])
+        self.assertEqual(1, len([call for call in applied["calls"] if call["driverName"].startswith("release-apply-")]))
 
     def test_p1_4_slug_lock_preflight_tag_check_checkout_lock_and_unique_paths(self) -> None:
         # sample.lock slug rejected

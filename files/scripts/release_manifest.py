@@ -9,7 +9,7 @@ import fnmatch
 import os
 import re
 from collections.abc import Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .db_targets import ORACLE_IDENTIFIER, Target, TargetResolutionError, resolve_target
@@ -18,8 +18,9 @@ from .release_fields import check_fields
 from .release_base import (
     BundleStep, CODE_MODES, PLSQL_CODE_TYPE_ANY_RE, ReleaseError, ReleaseUsageError, SCHEMA_VERSION, SECTION_DIRS,
     SHA256_RE, SQL_TOKEN_RE, SUPPORTED_OBJECT_TYPES, _DDL_IDENT_PART, _clean_ddl_ident, _parse_step_objects,
-    _read_json_object, _resolve_section_file, _validate_slug,
+    _is_reparse_or_symlink, _read_json_object, _resolve_section_file, _validate_slug,
 )
+from .release_includes import MARK, expand, included_files
 
 
 def _resolve_env_file(repo_root: Path, environ: Mapping[str, str] | None) -> Path | None:
@@ -40,6 +41,11 @@ def _load_env(repo_root: Path, environ: Mapping[str, str] | None) -> dict[str, s
         return read_project_env(env_path)
     except ConfigError as exc:
         raise ReleaseUsageError(str(exc)) from exc
+
+
+def sqlcl_unrestricted(values: Mapping[str, str]) -> bool:
+    """SQLCL_RESTRICTED=0 in .env: SQLcl runs release files without -R 3, and they may include other files."""
+    return str(values.get("SQLCL_RESTRICTED", "1")) == "0"
 
 
 def _resolve_schema_target(values: Mapping[str, str], environment: str, schema: str, *, operation: str = "migration") -> Target:
@@ -714,42 +720,66 @@ def _check_bundle_contents(
     forbidden_patterns: Sequence[str],
     *,
     step_texts: Mapping[str, str] | None = None,
+    includes_allowed: bool = False,
 ) -> None:
+    """Refuse a bundle whose files break the rules; includes_allowed is SQLCL_RESTRICTED=0."""
     for step in steps:
-        if step_texts is not None:
-            if step.rel_file not in step_texts:
-                raise ReleaseError(f"missing commit-pinned content for {step.rel_file}")
-            sql_text = step_texts[step.rel_file]
-        else:
-            sql_text = _step_text(step, None)
-        if sql_text.startswith("\ufeff"):
-            raise ReleaseError(f"{step.rel_file} starts with a byte order mark (BOM); save the file as UTF-8 without BOM")
-        if PLSQL_CODE_TYPE_ANY_RE.search(sql_text):
+        sql_text = _step_text(step, step_texts)
+        included = included_files(sql_text)
+        if included and not includes_allowed:
+            line_no = sql_text.split("\n").index(MARK + included[0]) + 1
+            raise ReleaseError(_nested_script_message(step.rel_file, line_no, f"@ {included[0]}"))
+        try:
+            _check_step_contents(step, sql_text, forbidden_patterns, pinned=step_texts is not None, includes_allowed=includes_allowed)
+        except ReleaseError as exc:
+            if included:
+                raise ReleaseError(f"{exc} (line numbers count the text of the included files: {', '.join(included)})") from None
+            raise
+
+
+def _nested_script_message(rel_file: str, line_no: int, preview: str) -> str:
+    return (
+        f"{rel_file} line {line_no}: nested SQLcl script-loading directive ({preview}) "
+        "is not allowed in release bundles while SQLcl runs restricted; SQLCL_RESTRICTED=0 in .env allows it"
+    )
+
+
+def _check_step_contents(
+    step: BundleStep, sql_text: str, forbidden_patterns: Sequence[str], *, pinned: bool, includes_allowed: bool,
+) -> None:
+    if sql_text.startswith("\ufeff"):
+        raise ReleaseError(f"{step.rel_file} starts with a byte order mark (BOM); save the file as UTF-8 without BOM")
+    if PLSQL_CODE_TYPE_ANY_RE.search(sql_text):
+        raise ReleaseError(
+            f"{step.rel_file} contains ALTER SESSION SET PLSQL_CODE_TYPE = INTERPRETED; "
+            "strip it (or re-collect) so ADB non-ADMIN logins do not fail with ORA-01031"
+        )
+    nested, masked = _scan_sql_text(sql_text)
+    if nested is not None:
+        line_no, preview = nested
+        if not includes_allowed:
+            raise ReleaseError(_nested_script_message(step.rel_file, line_no, preview))
+        if pinned:
             raise ReleaseError(
-                f"{step.rel_file} contains ALTER SESSION SET PLSQL_CODE_TYPE = INTERPRETED; "
-                "strip it (or re-collect) so ADB non-ADMIN logins do not fail with ORA-01031"
+                f"{step.rel_file} line {line_no}: the file of {preview} cannot be included from the release commit; "
+                "commit it inside the release folder and run `release check` on staging"
             )
-        nested, masked = _scan_sql_text(sql_text)
-        if nested is not None:
-            line_no, preview = nested
-            raise ReleaseError(
-                f"{step.rel_file} line {line_no}: nested SQLcl script-loading directive ({preview}) "
-                "is not allowed in release bundles"
-            )
-        _check_sqlcl_commands(step, sql_text)
-        _check_block_terminators(step, masked)
-        _check_ddl_statement_terminated(step, masked)
-        if forbidden_patterns:
-            name_candidates = [step.rel_file, step.path.name]
-            if step.object_name:
-                name_candidates.append(step.object_name)
-            for pattern in forbidden_patterns:
-                for cand in name_candidates:
-                    if _matches_pattern(cand, pattern):
-                        raise ReleaseError(f"forbidden pattern {pattern!r} matched {cand!r} in {step.rel_file}")
-                for token in SQL_TOKEN_RE.findall(sql_text):
-                    if _matches_pattern(token, pattern):
-                        raise ReleaseError(f"forbidden pattern {pattern!r} matched SQL identifier {token!r} in {step.rel_file}")
+        _expand_step(step, _read_step_file(step))  # raises with the reason
+        raise ReleaseError(f"{step.rel_file} line {line_no}: {preview} cannot be included here")
+    _check_sqlcl_commands(step, sql_text)
+    _check_block_terminators(step, masked)
+    _check_ddl_statement_terminated(step, masked)
+    if forbidden_patterns:
+        name_candidates = [step.rel_file, step.path.name]
+        if step.object_name:
+            name_candidates.append(step.object_name)
+        for pattern in forbidden_patterns:
+            for cand in name_candidates:
+                if _matches_pattern(cand, pattern):
+                    raise ReleaseError(f"forbidden pattern {pattern!r} matched {cand!r} in {step.rel_file}")
+            for token in SQL_TOKEN_RE.findall(sql_text):
+                if _matches_pattern(token, pattern):
+                    raise ReleaseError(f"forbidden pattern {pattern!r} matched SQL identifier {token!r} in {step.rel_file}")
 
 
 def _step_text(step: BundleStep, step_texts: Mapping[str, str] | None) -> str:
@@ -757,6 +787,29 @@ def _step_text(step: BundleStep, step_texts: Mapping[str, str] | None) -> str:
         if step.rel_file not in step_texts:
             raise ReleaseError(f"missing commit-pinned content for {step.rel_file}")
         return step_texts[step.rel_file]
+    text = _read_step_file(step)
+    try:
+        return _expand_step(step, text)
+    except ReleaseError:
+        return text  # _check_bundle_contents refuses the line that is left, with the reason
+
+
+def _expand_step(step: BundleStep, text: str) -> str:
+    """The text of a release file with the files it includes, read from its release folder."""
+    bundle_dir = step.path.parents[len(PurePosixPath(step.rel_file).parts) - 1]
+
+    def read(rel_file: str) -> str | None:
+        path = bundle_dir
+        for part in PurePosixPath(rel_file).parts:
+            path = path / part
+            if _is_reparse_or_symlink(path):
+                return None
+        return _read_step_file(BundleStep(step.section, step.schema, rel_file, path)) if path.is_file() else None
+
+    return expand(step.rel_file, text, read)
+
+
+def _read_step_file(step: BundleStep) -> str:
     try:
         return step.path.read_text(encoding="utf-8")
     except UnicodeDecodeError:

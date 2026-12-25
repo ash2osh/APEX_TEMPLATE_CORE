@@ -161,8 +161,8 @@ fi
 # split-schema project does not install directories nothing ever writes to.
 scope_directories() {
   case "$1" in
-    tables) printf '%s\n' tables triggers sequences ;;
-    code)   printf '%s\n' views packages procedures functions triggers synonyms ;;
+    tables) printf '%s\n' tables triggers sequences indexes materialized_views ;;
+    code)   printf '%s\n' views packages procedures functions triggers synonyms types ;;
     *) echo "unsupported backup scope: $1" >&2; return 1 ;;
   esac
 }

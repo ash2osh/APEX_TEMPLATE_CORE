@@ -15,6 +15,7 @@ from typing import Any
 from .release_base import (
     BundleStep, ReleaseError, SECTION_DIRS, _GIT_ENV_DROP, _is_reparse_or_symlink, _parse_json_object_bytes, _resolve_section_file,
 )
+from .release_includes import expand
 from .release_manifest import _load_and_validate_manifest
 from .release_state import LOCAL_APP_FILES, text_sha256
 
@@ -57,6 +58,33 @@ def _git_cat_file_blob(repo_root: Path, commit: str, repo_rel: str) -> bytes:
     return proc.stdout
 
 
+def _step_text_at_commit(repo_root: Path, commit: str, slug: str, rel_file: str) -> str:
+    """A release file as `commit` holds it, with the files it includes read from the same commit.
+
+    An include that cannot be used stays in the text; _check_bundle_contents refuses it.
+    """
+    def read(name: str) -> str | None:
+        repo_rel = f"releases/{slug}/{name}"
+        listed = _git_run(repo_root, "ls-tree", "-z", commit, "--", f":(literal){repo_rel}")
+        # Only a regular file: a committed symbolic link holds a path, not SQL.
+        if listed.returncode != 0 or not listed.stdout.startswith((b"100644 ", b"100755 ")):
+            return None
+        try:
+            return _git_cat_file_blob(repo_root, commit, repo_rel).decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ReleaseError(f"cannot decode {repo_rel} at {commit[:12]} as UTF-8: {exc}") from exc
+
+    repo_rel = f"releases/{slug}/{rel_file}"
+    try:
+        text = _git_cat_file_blob(repo_root, commit, repo_rel).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ReleaseError(f"cannot decode {repo_rel} at {commit[:12]} as UTF-8: {exc}") from exc
+    try:
+        return expand(rel_file, text, read)
+    except ReleaseError:
+        return text
+
+
 def _staged_order_from_git(repo_root: Path, slug: str, state: Mapping[str, Any]) -> list[dict[str, str]] | None:
     """The order staging ran the recorded steps in, read from release.json at the commits the record names.
 
@@ -77,7 +105,7 @@ def _staged_order_from_git(repo_root: Path, slug: str, state: Mapping[str, Any])
         try:
             manifest = _parse_json_object_bytes(_git_cat_file_blob(repo_root, commit, rel), rel)
             for rel_file, sha in files.items():
-                if text_sha256(_git_cat_file_blob(repo_root, commit, f"releases/{slug}/{rel_file}").decode("utf-8")) != sha:
+                if text_sha256(_step_text_at_commit(repo_root, commit, slug, rel_file)) != sha:
                     return None
             # The same rules as for a bundle on disk: a file may leave out its folder, a superseded step does not run,
             # and 04-verify runs one schema after the other.
@@ -302,11 +330,7 @@ def _load_pinned_prod_bundle(
                 raise ReleaseError(f"--env prod requires {repo_rel} to be tracked in Git before release")
             if _git_run(repo_root, "cat-file", "-e", f"{release_commit}:{repo_rel}").returncode != 0:
                 raise ReleaseError(f"--env prod requires {repo_rel} to be committed at HEAD ({release_commit[:12]})")
-            raw_bytes = _git_cat_file_blob(repo_root, release_commit, repo_rel)
-            try:
-                pinned_step_texts[step.rel_file] = raw_bytes.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                raise ReleaseError(f"cannot decode {repo_rel} at {release_commit[:12]} as UTF-8: {exc}") from exc
+            pinned_step_texts[step.rel_file] = _step_text_at_commit(repo_root, release_commit, slug, step.rel_file)
         return manifest, steps, schemas, apps, forbidden_patterns, pinned_step_texts
     except (OSError, subprocess.SubprocessError) as exc:
         raise ReleaseError(f"Git verification for --env prod failed: {exc}") from exc

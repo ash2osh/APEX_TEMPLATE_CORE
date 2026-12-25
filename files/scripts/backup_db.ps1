@@ -16,8 +16,8 @@ $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
 # to install a mirror that does not have exactly that many files.
 function Get-ScopeDirectory {
   param([Parameter(Mandatory = $true)][ValidateSet("tables", "code")][string] $Scope)
-  if ($Scope -eq "tables") { return @("tables", "triggers", "sequences") }
-  return @("views", "packages", "procedures", "functions", "triggers", "synonyms")
+  if ($Scope -eq "tables") { return @("tables", "triggers", "sequences", "indexes", "materialized_views") }
+  return @("views", "packages", "procedures", "functions", "triggers", "synonyms", "types")
 }
 
 function Get-SqlclSpoolSchemaName {

@@ -68,6 +68,7 @@ _BASE_ALLOWED_KEYS = frozenset({
     "MIGRATION_PREFLIGHT_INVENTORY_RETRIES",
     "SQLCL_PERSISTENT_SESSIONS",
     "SQLCL_POOL_MAX_READERS",
+    "SQLCL_RESTRICTED",
     "DEV_DBA_SQLCL_CONNECTION",
     "STAGING_DBA_SQLCL_CONNECTION",
     "STAGING_NEUTRALIZE_PRINCIPALS",
@@ -126,6 +127,8 @@ def validate_sqlcl_pool_settings(values: Mapping[str, object]) -> None:
         )
     if str(values.get("SQLCL_POOL_MAX_READERS", "2")) not in ("1", "2", "3", "4"):
         raise ConfigError("SQLCL_POOL_MAX_READERS must be 1, 2, 3 or 4")
+    if str(values.get("SQLCL_RESTRICTED", "1")) not in ("0", "1"):
+        raise ConfigError("SQLCL_RESTRICTED must be 1 (SQLcl runs release files restricted) or 0 (no restriction)")
 
 
 def _check_csv_shape(key: str, value: str) -> None:
