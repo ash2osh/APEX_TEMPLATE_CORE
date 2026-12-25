@@ -591,7 +591,7 @@
     },
     {
       "path": "tests/test_browser_mcp.py",
-      "sha256": "e602ceb08a2ceb7000fe5afe48dae7ba78ce8047c06a61390d631b496a9752df",
+      "sha256": "a9484973743b734b8ee888eee2ea39fd40a153bc9b648a1c911b45595a69197b",
       "executable": false
     },
     {
@@ -626,7 +626,7 @@
     },
     {
       "path": "tests/test_compare_schema.py",
-      "sha256": "85e9486c5d6741d3a218434ff218c6fc34d0c4c5f81633e3d605b4a296b0fe0b",
+      "sha256": "34798dc4d4b433018808db2103ccf143b74c5f4948ac3894b3816fb2d8254b5f",
       "executable": false
     },
     {

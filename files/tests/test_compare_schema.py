@@ -373,13 +373,13 @@ class EnvironmentReportTextTests(unittest.TestCase):
             }
 
         env = {
-            "DEV_CODE_SQLCL_CONNECTION": "dev_conn",
-            "DEV_CODE_SCHEMA": "APP",
-            "DEV_CODE_EXPECTED_USER": "APP",
+            "CODE_SQLCL_CONNECTION": "dev_conn",
+            "CODE_SCHEMA": "APP",
+            "CODE_EXPECTED_USER": "APP",
             "DEV_DBA_SQLCL_CONNECTION": "dev_dba",
-            "STAGING_CODE_SQLCL_CONNECTION": "stg_conn",
-            "STAGING_CODE_SCHEMA": "APP",
-            "STAGING_CODE_EXPECTED_USER": "APP",
+            "STAGING_SQLCL_CONNECTION": "stg_conn",
+            "STAGING_SCHEMA": "APP",
+            "STAGING_EXPECTED_USER": "APP",
             "TABLES_PREFIXES": "XX_",
             "CODE_PREFIXES": "PKG_",
         }
