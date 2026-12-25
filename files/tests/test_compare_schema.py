@@ -384,7 +384,7 @@ class EnvironmentReportTextTests(unittest.TestCase):
             "CODE_PREFIXES": "PKG_",
         }
         code = compare_schema.main_compare_env(
-            ["--from", "dev", "--to", "staging", "--sections", "object-grants", "--format", "json"],
+            ["--from", "dev", "--to", "staging", "--section", "object-grants", "--format", "json"],
             environ=env,
             capture_environment_fn=fake_capture,
         )
