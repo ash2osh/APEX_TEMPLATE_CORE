@@ -139,7 +139,6 @@ def _patch_base_guard_lines(target: Target, step: BundleStep, expected_source: s
         "  l_len            PLS_INTEGER;",
         "  l_next           PLS_INTEGER;",
         "  l_off            PLS_INTEGER;",
-        "  l_take           PLS_INTEGER;",
         "  l_chunk          VARCHAR2(32767);",
         "  l_line           VARCHAR2(32767);",
         "  l_started        BOOLEAN := FALSE;",
@@ -188,13 +187,12 @@ def _patch_base_guard_lines(target: Target, step: BundleStep, expected_source: s
         "    IF l_len > 0 THEN",
         "      l_off := 0;",
         "      WHILE l_off < l_len LOOP",
-        "        l_chunk := DBMS_LOB.SUBSTR(l_raw, 8000, l_pos + l_off);",
-        "        IF l_chunk IS NULL THEN",
+        "        l_chunk := DBMS_LOB.SUBSTR(l_raw, LEAST(8000, l_len - l_off), l_pos + l_off);",
+        "        IF l_chunk IS NULL OR LENGTH2(l_chunk) = 0 THEN",
         "          EXIT;",
         "        END IF;",
-        "        l_take := LEAST(LENGTH(l_chunk), l_len - l_off);",
-        "        l_line := l_line || SUBSTR(l_chunk, 1, l_take);",
-        "        l_off := l_off + l_take;",
+        "        l_line := l_line || l_chunk;",
+        "        l_off := l_off + LENGTH2(l_chunk);",
         "      END LOOP;",
         "    END IF;",
         "    l_line := REPLACE(l_line, CHR(13), '');",
@@ -290,7 +288,11 @@ def _sql_step_lines(
             # ASHARIF 2026-11-25: a finished 01-ddl step is saved before its END marker, so a later
             # failure cannot roll it back and the partial record (--resume) tells the truth.
             lines.append("COMMIT;")
-        lines.append(f"PROMPT RELEASE_STEP_END:{step.rel_file}")
+        lines.extend([
+            "SET TERMOUT ON",
+            "SET ECHO OFF",
+            f"PROMPT RELEASE_STEP_END:{step.rel_file}",
+        ])
     return lines
 
 
@@ -298,6 +300,10 @@ def _post_apply_lines(target: Target, code_steps: Sequence[BundleStep]) -> list[
     q_schema = _sql_literal(target.schema)
     lines = [
         "SET DEFINE OFF",
+        "SET TERMOUT ON",
+        "SET ECHO OFF",
+        "SET FEEDBACK OFF",
+        "SET SERVEROUTPUT ON SIZE UNLIMITED",
         "WHENEVER SQLERROR EXIT FAILURE ROLLBACK",
         "DECLARE",
         "  l_payload JSON_OBJECT_T := JSON_OBJECT_T();",
@@ -432,7 +438,7 @@ def _render_batch_apply_driver(
     lines = [RESTRICTED_DRIVER_MARKER, *_apply_session_prelude(target)]
     lines.extend(_target_identity_guard_lines(target, confirm_target=confirm_target, preflight_con_name=preflight_con_name))
     lines.extend(_sql_step_lines(target, batch_steps, confirm_target=confirm_target, preflight_con_name=preflight_con_name, allow_existing=allow_existing, patch_sources=patch_sources, step_texts=step_texts))
-    lines.extend(["PROMPT RELEASE_BATCH_APPLIED", driver_epilogue(True), ""])
+    lines.extend(["SET TERMOUT ON", "SET ECHO OFF", "PROMPT RELEASE_BATCH_APPLIED", driver_epilogue(True), ""])
     return "\n".join(lines)
 
 
@@ -572,9 +578,11 @@ def _render_verify_driver(
             *_target_identity_guard_lines(
                 target, confirm_target=confirm_target, preflight_con_name=preflight_con_name, check_schema=False
             ),
+            "SET TERMOUT ON",
+            "SET ECHO OFF",
             f"PROMPT RELEASE_VERIFY_END:{step.rel_file}",
         ])
-    lines.extend(["PROMPT RELEASE_VERIFY_OK", driver_epilogue(False), ""])
+    lines.extend(["SET TERMOUT ON", "SET ECHO OFF", "PROMPT RELEASE_VERIFY_OK", driver_epilogue(False), ""])
     return "\n".join(lines)
 
 

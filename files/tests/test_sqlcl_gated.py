@@ -189,6 +189,36 @@ class GatedSessionTests(unittest.TestCase):
                               and Path(f"/proc/{pid}/cmdline").read_bytes()])
         self.assertEqual(["0", "1", "2"], self._ran())
 
+    def test_session_dispatch_stats_records_gated_mode_and_sessions(self) -> None:
+        from scripts.sqlcl_session import SessionDispatchStats
+
+        stats = SessionDispatchStats()
+        stats.record({
+            "mode": "gated",
+            "dispatched": True,
+            "success": True,
+            "processStarts": 1,
+            "connectionAttempts": 1,
+            "sessionsEstablished": 1,
+            "startupSeconds": 0.125,
+        })
+        stats.record({
+            "mode": "gated",
+            "dispatched": True,
+            "success": True,
+            "processStarts": 0,
+            "connectionAttempts": 0,
+            "sessionsEstablished": 0,
+            "startupSeconds": 0.0,
+        })
+        snap = stats.snapshot()
+        self.assertEqual(snap["mode"], "gated")
+        self.assertEqual(snap["gatedDrivers"], 2)
+        self.assertEqual(snap["oneShotDrivers"], 0)
+        self.assertEqual(snap["sessionsEstablished"], 1)
+        self.assertEqual(snap["databaseSessions"], 1)
+        self.assertEqual(snap["startupSeconds"], 0.125)
+
 
 if __name__ == "__main__":
     unittest.main()

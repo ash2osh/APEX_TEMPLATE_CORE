@@ -256,7 +256,7 @@ def _matches_pattern(candidate: str, pattern: str) -> bool:
 
 
 _Q_QUOTE_PAIRS = {"[": "]", "{": "}", "(": ")", "<": ">"}
-_START_DIRECTIVE_RE = re.compile(r"(?i)^START[ \t]+(?!(?:WITH\b|[,;)=:<>!+\-*/]))\S+")
+_START_DIRECTIVE_RE = re.compile(r"(?i)^STA(?:R|RT)?[ \t]+(?!(?:WITH\b|[,;)=:<>!+\-*/]))\S+")
 _EXPLICIT_CREATE_OWNER_RE = re.compile(
     rf"(?is)\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:FORCE|NOFORCE|EDITIONABLE|NONEDITIONABLE)\s+)*"
     rf"(PACKAGE\s+BODY|TYPE\s+BODY|PACKAGE|TYPE|VIEW|TRIGGER|PROCEDURE|FUNCTION)\s+"

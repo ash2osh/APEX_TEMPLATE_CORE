@@ -358,7 +358,31 @@ def _collect_sources(tokens: Sequence[_Token]) -> tuple[set[str], set[str]]:
             if current_depth == clause_depth and current.kind == "symbol" and current.raw == ",":
                 index += 1
                 continue
-            if current_depth != clause_depth or _identifier(current) is None:
+            if current_depth != clause_depth:
+                index += 1
+                continue
+
+            if current.raw == "(":
+                source_offsets.add(index)
+                close = index + 1
+                while close < len(tokens) and not (tokens[close].raw == ")" and depths[close] == clause_depth + 1):
+                    close += 1
+                if close >= len(tokens):
+                    break
+                # Keep subquery body tokens out of source_offsets so _validate_tokens still checks inner qualifiers.
+                source_offsets.add(close)
+                index = close + 1
+                if index < len(tokens) and tokens[index].kind == "word" and tokens[index].value == "as":
+                    source_offsets.add(index)
+                    index += 1
+                alias = _identifier(tokens[index]) if index < len(tokens) and depths[index] == clause_depth else None
+                if alias is not None and alias not in _ALIAS_RESERVED:
+                    qualifiers.add(alias)
+                    source_offsets.add(index)
+                    index += 1
+                continue
+
+            if _identifier(current) is None:
                 index += 1
                 continue
 
@@ -374,26 +398,16 @@ def _collect_sources(tokens: Sequence[_Token]) -> tuple[set[str], set[str]]:
                         close += 1
                     if close >= len(tokens):
                         break
-                    source_offsets.update(range(index, close + 1))
+                    # Only mark subquery parens (never the body) so inner qualifiers stay validated.
+                    if (
+                        index + 1 < close
+                        and tokens[index + 1].kind == "word"
+                        and tokens[index + 1].value in {"select", "with"}
+                    ):
+                        source_offsets.update((index, close))
+                    else:
+                        source_offsets.update(range(index, close + 1))
                     index = close + 1
-                continue
-
-            if current.raw == "(":
-                source_offsets.add(index)
-                close = index + 1
-                while close < len(tokens) and not (tokens[close].raw == ")" and depths[close] == clause_depth + 1):
-                    close += 1
-                if close >= len(tokens):
-                    break
-                source_offsets.update(range(index, close + 1))
-                index = close + 1
-                if index < len(tokens) and tokens[index].kind == "word" and tokens[index].value == "as":
-                    index += 1
-                alias = _identifier(tokens[index]) if index < len(tokens) and depths[index] == clause_depth else None
-                if alias is not None and alias not in _ALIAS_RESERVED:
-                    qualifiers.add(alias)
-                    source_offsets.add(index)
-                    index += 1
                 continue
 
             components = [_identifier(current)]

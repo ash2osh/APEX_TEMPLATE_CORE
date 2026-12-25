@@ -804,5 +804,33 @@ def process_is_running(pid: int) -> bool:
         kernel32.CloseHandle(handle)
 
 
+class DispatchErrorCleanupTests(unittest.TestCase):
+    def test_dispatch_responses_drains_pending_waiters_and_shuts_down_on_write_runtime_error(self) -> None:
+        import io
+        import queue
+        import threading
+
+        bridge = object.__new__(ChromeMcpDaemon)
+        bridge.lock = threading.Lock()
+        bridge.pending_lock = threading.Lock()
+        bridge.stopping = threading.Event()
+        waiter: queue.Queue[dict] = queue.Queue(maxsize=1)
+        bridge.pending = {1: waiter}
+        bridge.logs = []
+        bridge._log = bridge.logs.append
+        shutdown_called = threading.Event()
+        bridge.shutdown = shutdown_called.set
+
+        class FakeProc:
+            stdout = io.StringIO('{"jsonrpc":"2.0","id":99,"method":"roots/list"}\n')
+
+        bridge.proc = FakeProc()
+        bridge._write = lambda _msg: (_ for _ in ()).throw(RuntimeError("stdin closed"))
+        bridge._dispatch_responses()
+        self.assertEqual(waiter.get_nowait()["error"]["code"], -32000)
+        self.assertTrue(shutdown_called.is_set())
+        self.assertTrue(any("failed to decline server request" in msg for msg in bridge.logs))
+
+
 if __name__ == "__main__":
     unittest.main()

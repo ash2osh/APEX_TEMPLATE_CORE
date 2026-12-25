@@ -304,6 +304,44 @@ class SqlclBoundedOutputTests(unittest.TestCase):
                 env=os.environ,
             )
 
+    def test_windows_algorithm_joins_reader_on_keyboard_interrupt(self):
+        import threading
+
+        real_read = os.read
+        cancel_event = threading.Event()
+        read_finished = threading.Event()
+
+        def delayed_read(descriptor, size):
+            time.sleep(0.15)
+            try:
+                return real_read(descriptor, size)
+            finally:
+                read_finished.set()
+
+        def stop_process(process, _job):
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=2)
+
+        threading.Timer(0.05, cancel_event.set).start()
+        with tempfile.TemporaryDirectory() as temporary, \
+                patch.object(windows_job, "_Job", side_effect=OSError("unavailable"), create=True), \
+                patch.object(windows_job.os, "read", side_effect=delayed_read), \
+                patch.object(windows_job, "_terminate_tree", side_effect=stop_process):
+            with self.assertRaises(KeyboardInterrupt) as ctx:
+                windows_job._run_bounded(
+                    [sys.executable, "-c", "import sys, time; sys.stdout.buffer.write(b'ok'); sys.stdout.flush(); time.sleep(2)"],
+                    input_text="",
+                    timeout=5,
+                    output_limit_bytes=1024,
+                    text=True,
+                    cwd=temporary,
+                    env=os.environ,
+                    console_cancel_event=cancel_event,
+                )
+            self.assertTrue(read_finished.is_set())
+            self.assertIsInstance(getattr(ctx.exception, "sqlcl_output", None), str)
+
     def test_output_cap_stops_the_process_tree_and_preserves_only_capped_diagnostics(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -421,39 +421,41 @@ class ChromeMcpDaemon:
     def _dispatch_responses(self) -> None:
         """Route every MCP stdout line to the waiting request; answer server->client requests."""
         assert self.proc and self.proc.stdout
-        for line in self.proc.stdout:
-            try:
-                message = json.loads(line)
-            except json.JSONDecodeError:
-                self._log(f"chrome-devtools-mcp: non-JSON output ignored: {line.rstrip()[:200]}")
-                continue
-            if "id" in message and "method" in message:
-                # A request from the server (roots/list, sampling, ...): decline politely.
-                with self.lock:
-                    try:
-                        self._write({"jsonrpc": "2.0", "id": message["id"],
-                                     "error": {"code": -32601, "message": "Method not supported by daemon"}})
-                    except (OSError, ValueError):
-                        pass
-                continue
-            if "id" not in message:
-                continue  # notification
+        try:
+            for line in self.proc.stdout:
+                try:
+                    message = json.loads(line)
+                except json.JSONDecodeError:
+                    self._log(f"chrome-devtools-mcp: non-JSON output ignored: {line.rstrip()[:200]}")
+                    continue
+                if "id" in message and "method" in message:
+                    # A request from the server (roots/list, sampling, ...): decline politely.
+                    with self.lock:
+                        try:
+                            self._write({"jsonrpc": "2.0", "id": message["id"],
+                                         "error": {"code": -32601, "message": "Method not supported by daemon"}})
+                        except (OSError, ValueError, RuntimeError) as exc:
+                            self._log(f"chrome-devtools-mcp: failed to decline server request: {exc}")
+                    continue
+                if "id" not in message:
+                    continue  # notification
+                with self.pending_lock:
+                    waiter = self.pending.pop(message["id"], None)
+                if waiter is None:
+                    self._log(f"chrome-devtools-mcp: late or unknown response id {message.get('id')!r} dropped")
+                    continue
+                waiter.put(message)
+        finally:
+            # stdout closed or reader exited: fail every pending request
             with self.pending_lock:
-                waiter = self.pending.pop(message["id"], None)
-            if waiter is None:
-                self._log(f"chrome-devtools-mcp: late or unknown response id {message.get('id')!r} dropped")
-                continue
-            waiter.put(message)
-        # stdout closed: fail every pending request
-        with self.pending_lock:
-            waiters = list(self.pending.values())
-            self.pending.clear()
-        for waiter in waiters:
-            waiter.put({"jsonrpc": "2.0", "error": {"code": -32000, "message": "chrome-devtools-mcp closed its response stream"}})
-        if not self.stopping.is_set():
-            # The MCP child is gone: a daemon without it would only fail every later call.
-            self._log("chrome-devtools-mcp exited; shutting down daemon")
-            self.shutdown()
+                waiters = list(self.pending.values())
+                self.pending.clear()
+            for waiter in waiters:
+                waiter.put({"jsonrpc": "2.0", "error": {"code": -32000, "message": "chrome-devtools-mcp closed its response stream"}})
+            if not self.stopping.is_set():
+                # The MCP child is gone: a daemon without it would only fail every later call.
+                self._log("chrome-devtools-mcp exited; shutting down daemon")
+                self.shutdown()
 
     def call_tool(self, tool_name: str, arguments: dict) -> dict:
         if tool_name not in ALLOWED_TOOLS:

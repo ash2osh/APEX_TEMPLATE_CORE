@@ -295,8 +295,13 @@ ORDER BY m.mview_name;
 -- The code scope excludes the same triggers (NOT EXISTS below), so each is
 -- exported exactly once.
 SELECT 'SPOOL database/&&spool_schema/triggers/' || REPLACE(t.trigger_name, '$', '-S-') || '.sql'
-       || CHR(10) || 'SELECT DBMS_METADATA.GET_DDL(''TRIGGER'', ''' || t.trigger_name
-       || ''', ''&&target_schema'') FROM DUAL' || CHR(59)
+       || CHR(10) || CASE WHEN EXISTS (
+            SELECT 1 FROM all_source long_line
+            WHERE long_line.owner = t.owner AND long_line.name = t.trigger_name
+              AND long_line.type = 'TRIGGER' AND LENGTHB(long_line.text) = 4000
+          ) THEN '@scripts/backup_db_long_lines.sql TRIGGER ' || t.trigger_name
+          ELSE 'SELECT DBMS_METADATA.GET_DDL(''TRIGGER'', ''' || t.trigger_name
+       || ''', ''&&target_schema'') FROM DUAL' || CHR(59) END
        || CHR(10) || 'SPOOL OFF'
 FROM all_triggers t
 WHERE LOWER('&&object_scope') = 'tables'
@@ -559,8 +564,13 @@ WHERE LOWER('&&object_scope') = 'code'
 ORDER BY object_name;
 
 SELECT 'SPOOL database/&&spool_schema/triggers/' || REPLACE(object_name, '$', '-S-') || '.sql'
-       || CHR(10) || 'SELECT DBMS_METADATA.GET_DDL(''TRIGGER'', ''' || object_name
-       || ''', ''&&target_schema'') FROM DUAL' || CHR(59)
+       || CHR(10) || CASE WHEN EXISTS (
+            SELECT 1 FROM all_source long_line
+            WHERE long_line.owner = objects_to_export.owner AND long_line.name = objects_to_export.object_name
+              AND long_line.type = 'TRIGGER' AND LENGTHB(long_line.text) = 4000
+          ) THEN '@scripts/backup_db_long_lines.sql TRIGGER ' || object_name
+          ELSE 'SELECT DBMS_METADATA.GET_DDL(''TRIGGER'', ''' || object_name
+       || ''', ''&&target_schema'') FROM DUAL' || CHR(59) END
        || CHR(10) || 'SPOOL OFF'
 FROM all_objects objects_to_export
 WHERE LOWER('&&object_scope') = 'code'

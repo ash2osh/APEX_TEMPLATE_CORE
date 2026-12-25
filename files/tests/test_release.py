@@ -3262,12 +3262,15 @@ class ReleaseBundleTests(unittest.TestCase):
     def test_termination_signals_become_keyboard_interrupt_during_a_run(self) -> None:
         for signum in (signal.Signals["SIGTERM"], signal.Signals["SIGHUP"]):
             with self.subTest(signal=signum):
-                previous = signal.getsignal(signum)
-                with self.assertRaises(KeyboardInterrupt):
-                    with release._interrupt_on_signals():
-                        os.kill(os.getpid(), signum)
-                        time.sleep(1)
-                self.assertEqual(signal.getsignal(signum), previous)
+                previous = signal.signal(signum, signal.SIG_DFL)
+                try:
+                    with self.assertRaises(KeyboardInterrupt):
+                        with release._interrupt_on_signals():
+                            os.kill(os.getpid(), signum)
+                            time.sleep(1)
+                    self.assertEqual(signal.getsignal(signum), signal.SIG_DFL)
+                finally:
+                    signal.signal(signum, previous)
 
     @unittest.skipIf(os.name == "nt", "POSIX signals")
     def test_an_ignored_signal_stays_ignored(self) -> None:

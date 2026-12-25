@@ -525,6 +525,23 @@ class ResetBlockTests(unittest.TestCase):
             "DEFINE lifecycle_user_hex = 41\nSELECT &&page FROM dual;\n-- &single is not defined\n"
         ))
 
+    def test_send_converts_broken_pipe_to_process_ended(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            run_dir = Path(temporary)
+            fifo = run_dir / "s0.sql"
+            fifo.write_text("", encoding="utf-8")
+            proc = object.__new__(sqlcl_pool.SqlclProcess)
+            proc.slots = [fifo]
+            proc.next_slot = 0
+            proc.alive = lambda: True  # type: ignore[assignment]
+            with patch("scripts.sqlcl_pool.os.open", return_value=99), \
+                    patch("scripts.sqlcl_pool.os.set_blocking"), \
+                    patch("scripts.sqlcl_pool.select.select", return_value=([], [99], [])), \
+                    patch("scripts.sqlcl_pool.os.write", side_effect=BrokenPipeError("broken")), \
+                    patch("scripts.sqlcl_pool.os.close"):
+                with self.assertRaises(sqlcl_pool._ProcessEnded):
+                    proc._send("SELECT 1 FROM DUAL;\n", time.monotonic() + 5, 5.0, None)
+
 
 if __name__ == "__main__":
     unittest.main()

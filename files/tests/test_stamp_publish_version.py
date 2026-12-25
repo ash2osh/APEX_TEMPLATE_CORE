@@ -101,6 +101,21 @@ class StampPublishVersionTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(after, source)
 
+    def test_ignores_version_and_name_lines_inside_fenced_blocks(self) -> None:
+        source = (
+            HEADER
+            + "    source: ```\n"
+            + '    version: "fake-inside-fence"\n'
+            + '    name: "fake-name"\n'
+            + "    ```\n"
+            + '    version: "1.0 [OLD-2026-01-01r001]"\n'
+            + BODY
+        )
+        result, after = self.stamp(source, "ASHARIF", "2026-12-25")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('    version: "fake-inside-fence"\n', after)
+        self.assertIn('    version: "1.0 [ASHARIF-2026-12-25r001]"\n', after)
+
 
 if __name__ == "__main__":
     unittest.main()

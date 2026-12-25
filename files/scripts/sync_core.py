@@ -432,9 +432,19 @@ def dirty_paths(root: Path, rels: list[str]) -> set[str]:
     for start in range(0, len(rels), _STATUS_CHUNK):
         chunk = rels[start : start + _STATUS_CHUNK]
         out = git(root, "--no-optional-locks", "--literal-pathspecs", "status", "--porcelain", "-z", "--untracked-files=all", "--", *chunk)
-        for record in out.split(b"\0"):
-            if len(record) > 3:
-                dirty.add(record[3:].decode("utf-8", "replace"))
+        records = out.split(b"\0")
+        idx = 0
+        while idx < len(records):
+            record = records[idx]
+            idx += 1
+            if len(record) <= 3:
+                continue
+            status = record[:2]
+            dirty.add(record[3:].decode("utf-8", "replace"))
+            if b"R" in status or b"C" in status:
+                if idx < len(records) and records[idx]:
+                    dirty.add(records[idx].decode("utf-8", "replace"))
+                    idx += 1
     return dirty
 
 

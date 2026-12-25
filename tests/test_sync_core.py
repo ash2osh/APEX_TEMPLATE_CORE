@@ -760,6 +760,27 @@ class CoreRepositoryTests(unittest.TestCase):
         self.assertIn("tests/test_ci_run_tests.py", paths)
         self.assertEqual(self.manifest["excluded"], [])
 
+    def test_dirty_paths_preserves_old_path_on_git_rename(self) -> None:
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            def git(*args: str) -> None:
+                subprocess.run(
+                    ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", *args],
+                    check=True, capture_output=True, stdin=subprocess.DEVNULL,
+                )
+            git("init", "-q", "-b", "main")
+            (repo / "scripts").mkdir()
+            (repo / "scripts" / "old_name.py").write_text("x = 1\n", encoding="utf-8")
+            git("add", "-A")
+            git("commit", "-q", "-m", "init")
+            git("mv", "scripts/old_name.py", "scripts/new_name.py")
+            dirty = sc.dirty_paths(repo, ["scripts/old_name.py", "scripts/new_name.py"])
+            self.assertIn("scripts/old_name.py", dirty)
+            self.assertIn("scripts/new_name.py", dirty)
+
 
 if __name__ == "__main__":
     unittest.main()

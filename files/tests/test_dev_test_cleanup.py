@@ -601,7 +601,7 @@ class TestProjectCleanupContract(unittest.TestCase):
                     patch("scripts.path_utils.os.path.samefile", side_effect=samefile_with_windows_alias), \
                     patch("scripts.dev_test_cleanup.resolve_target", return_value=target), \
                     patch("scripts.dev_test_cleanup._capture_live_inventory", return_value=live), \
-                    patch("scripts.dev_test_runtime.read_rows", return_value=rows), \
+                    patch("scripts.dev_test_runtime.read_rows", return_value=rows) as read_rows_mock, \
                     patch("scripts.dev_test_checks.run_checks", side_effect=checks_runner):
                 plan = plan_cleanup(run, {})
                 self.assertEqual(plan["status"], "READY")
@@ -609,12 +609,50 @@ class TestProjectCleanupContract(unittest.TestCase):
                 first = cleanup_run(run, {}, runner=sqlcl_runner)
                 second = cleanup_run(run, {}, runner=sqlcl_runner)
 
+            self.assertTrue(all(call.kwargs.get("full_identity") is True for call in read_rows_mock.call_args_list))
             self.assertEqual(first["status"], "COMPLETE")
             self.assertTrue(first["postconditionsPassed"])
             self.assertEqual(second["status"], "COMPLETE")
             self.assertEqual(len(step_calls), 1)
             self.assertEqual(retained_order_lines, set())
             self.assertEqual(check_calls, [["rows-absent"], ["rows-absent"], ["rows-absent"]])
+
+    def test_project_cleanup_accepts_rendered_object_tokens_quoted_owner_and_missing_semicolon(self) -> None:
+        from scripts.dev_test_cleanup import _validate_project_cleanup_sql
+
+        parsed_del = _validate_project_cleanup_sql(
+            'DELETE FROM "APP"."DT_ORDERS" WHERE id = :DEVTEST_ORDER_ID',
+            "APP",
+            {"DEVTEST_ORDER_ID"},
+            {"DT_ORDERS": "TABLE"},
+        )
+        self.assertEqual(parsed_del["kind"], "delete")
+        self.assertEqual(parsed_del["owner"], "APP")
+        self.assertEqual(parsed_del["name"], "DT_ORDERS")
+
+        parsed_drop = _validate_project_cleanup_sql(
+            'DROP TABLE "APP"."DT_ORDERS";',
+            "APP",
+            set(),
+            {"DT_ORDERS": "TABLE"},
+        )
+        self.assertEqual(parsed_drop["kind"], "drop")
+        self.assertEqual(parsed_drop["name"], "DT_ORDERS")
+
+        with self.assertRaises(ValueError):
+            _validate_project_cleanup_sql(
+                'DROP TABLE "OTHER"."DT_ORDERS";',
+                "APP",
+                set(),
+                {"DT_ORDERS": "TABLE"},
+            )
+        with self.assertRaises(ValueError):
+            _validate_project_cleanup_sql(
+                'DELETE FROM "OTHER"."DT_ORDERS" WHERE id = :DEVTEST_ORDER_ID;',
+                "APP",
+                {"DEVTEST_ORDER_ID"},
+                {"DT_ORDERS": "TABLE"},
+            )
 
 
 if __name__ == "__main__":

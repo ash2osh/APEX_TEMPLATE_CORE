@@ -76,18 +76,66 @@ def next_version(current: str, developer: str, publish_date: str) -> str:
     return f"{base} {stamp}" if base else stamp
 
 
+def iter_unfenced_lines(source: str):
+    """Yield (start_offset, end_offset, line_without_newline) for lines outside ``` fences."""
+    fenced = False
+    offset = 0
+    for chunk in source.splitlines(keepends=True):
+        body = chunk.rstrip("\r\n")
+        start = offset
+        end = offset + len(body)
+        offset += len(chunk)
+        stripped = body.lstrip()
+        fence_count = len(re.findall(r"(?<!\\)```", stripped))
+        if fenced:
+            if stripped.startswith("```") or fence_count % 2 == 1:
+                fenced = False
+            continue
+        if stripped.startswith("```"):
+            # An odd count opens a multiline fence; an even count closes on the same line.
+            if fence_count % 2 == 1:
+                fenced = True
+            continue
+        yield start, end, body
+
+
+def find_version_lines(source: str) -> list[tuple[int, int, str]]:
+    """Return (start, end, raw_value) for every unfenced application-level `    version: ` line."""
+    matches: list[tuple[int, int, str]] = []
+    for start, end, body in iter_unfenced_lines(source):
+        match = VERSION_LINE.fullmatch(body)
+        if match is not None:
+            matches.append((start, end, match.group(1)))
+    return matches
+
+
+def find_name_line(source: str) -> tuple[int, int] | None:
+    """Return (start, end) for the first unfenced application-level `    name: ` line."""
+    for start, end, body in iter_unfenced_lines(source):
+        if NAME_LINE.fullmatch(body) is not None:
+            return start, end
+    return None
+
+
+def extract_version_raw(source: str) -> str | None:
+    """Return the raw value of the unfenced application-level `    version: ` line, if any."""
+    versions = find_version_lines(source)
+    return versions[0][2] if versions else None
+
+
 def stamp_application(path: Path, developer: str, publish_date: str) -> str:
     source = path.read_text(encoding="utf-8")
-    versions = list(VERSION_LINE.finditer(source))
+    versions = find_version_lines(source)
     if len(versions) > 1:
         raise ValueError(f"{path} has more than one application version line")
     if versions:
-        match = versions[0]
-        current = parse_version(match.group(1))
+        start, end, raw_value = versions[0]
+        current = parse_version(raw_value)
     else:
-        match = NAME_LINE.search(source)
-        if match is None:
+        name_span = find_name_line(source)
+        if name_span is None:
             raise ValueError(f"{path} has no application name line to place the version after")
+        start, end = name_span
         current = DEFAULT_VERSION
 
     updated = next_version(current, developer, publish_date)
@@ -98,9 +146,9 @@ def stamp_application(path: Path, developer: str, publish_date: str) -> str:
 
     line = f"    version: {quote_version(updated)}"
     if versions:
-        source = source[: match.start()] + line + source[match.end():]
+        source = source[:start] + line + source[end:]
     else:
-        source = source[: match.end()] + "\n" + line + source[match.end():]
+        source = source[:end] + "\n" + line + source[end:]
     with path.open("w", encoding="utf-8", newline="\n") as output:
         output.write(source)
     return updated

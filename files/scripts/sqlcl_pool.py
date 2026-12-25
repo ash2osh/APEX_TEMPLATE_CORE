@@ -434,6 +434,12 @@ class SqlclProcess:
                     written = os.write(descriptor, data)
                 except BlockingIOError:
                     continue
+                except BrokenPipeError:
+                    raise _ProcessEnded() from None
+                except OSError as error:
+                    if error.errno == errno.EPIPE:
+                        raise _ProcessEnded() from None
+                    raise
                 data = data[written:]
         finally:
             os.close(descriptor)

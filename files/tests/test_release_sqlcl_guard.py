@@ -335,6 +335,43 @@ class FinishedStepTests(unittest.TestCase):
         )
         self.assertEqual(finished, set())
 
+    def test_drivers_restore_termout_echo_and_serveroutput_before_markers(self) -> None:
+        from scripts import release_base, release_drivers
+        from scripts.db_targets import Target
+
+        target = Target("staging", "STG_CONN", "APP", "APP", "staging")
+        with tempfile.TemporaryDirectory() as tmp:
+            step_path = Path(tmp) / "001.sql"
+            step_path.write_text("SET TERMOUT OFF\nSET SERVEROUTPUT OFF\nCREATE TABLE t (id NUMBER);\n", encoding="utf-8")
+            step = release_base.BundleStep("ddl", "APP", "01-ddl/001.sql", step_path)
+            batch_sql = release_drivers._render_batch_apply_driver(target, [step])
+            self.assertIn("SET TERMOUT ON\nSET ECHO OFF\nPROMPT RELEASE_STEP_END:01-ddl/001.sql", batch_sql)
+            self.assertIn("SET TERMOUT ON\nSET ECHO OFF\nPROMPT RELEASE_BATCH_APPLIED", batch_sql)
+            post_sql = "\n".join(release_drivers._post_apply_lines(target, []))
+            self.assertIn("SET TERMOUT ON\nSET ECHO OFF\nSET FEEDBACK OFF\nSET SERVEROUTPUT ON SIZE UNLIMITED", post_sql)
+            vpath = Path(tmp) / "v.sql"
+            vpath.write_text("SET TERMOUT OFF\nSELECT 1 FROM DUAL;\n", encoding="utf-8")
+            vstep = release_base.BundleStep("verify", "APP", "04-verify/v.sql", vpath)
+            verify_sql = release_drivers._render_verify_driver(target, [vstep])
+            self.assertIn("SET TERMOUT ON\nSET ECHO OFF\nPROMPT RELEASE_VERIFY_END:04-verify/v.sql", verify_sql)
+            self.assertIn("SET TERMOUT ON\nSET ECHO OFF\nPROMPT RELEASE_VERIFY_OK", verify_sql)
+
+    def test_patch_base_guard_uses_length2_for_clob_slicing(self) -> None:
+        from scripts import release_base, release_drivers
+        from scripts.db_targets import Target
+
+        target = Target("staging", "STG_CONN", "APP", "APP", "staging")
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "p.sql"
+            p.write_text("CREATE OR REPLACE PROCEDURE p AS BEGIN NULL; END;\n/\n", encoding="utf-8")
+            step = release_base.BundleStep("code", "APP", "02-code/p.sql", p, "PROCEDURE", "P", "patch")
+            guard = "\n".join(release_drivers._patch_base_guard_lines(target, step, "CREATE OR REPLACE PROCEDURE p AS BEGIN NULL; END;\n"))
+            self.assertIn("DBMS_LOB.SUBSTR(l_raw, LEAST(8000, l_len - l_off), l_pos + l_off);", guard)
+            self.assertIn("LENGTH2(l_chunk)", guard)
+            self.assertNotIn("LENGTH(l_chunk)", guard)
+            self.assertNotIn("SUBSTR(l_chunk, 1, l_take)", guard)
+            self.assertNotIn("l_take", guard)
+
 
 if __name__ == "__main__":
     unittest.main()

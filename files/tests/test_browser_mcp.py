@@ -420,6 +420,31 @@ class BrowserMcpTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(json.loads((repo / ".browser-mcp-selection.json").read_text(encoding="utf-8"))['selection'], "firefox")
 
+    def test_dotted_key_conflict_rejected_without_tomllib_and_none_prints_removed(self) -> None:
+        import contextlib
+        import io
+        from scripts import browser_mcp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            codex_path = repo / ".codex" / "config.toml"
+            codex_path.parent.mkdir(parents=True)
+            codex_path.write_text('mcp_servers.chrome-devtools.command = "custom"\n', encoding="utf-8")
+            with self.assertRaises(browser_mcp.SetupError):
+                browser_mcp.render_codex_config(codex_path, "chrome")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(browser_mcp.setup(repo, "chrome"), 0)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(browser_mcp.setup(repo, "none"), 0)
+            text = out.getvalue()
+            self.assertIn("Removed ", text)
+            self.assertNotIn("Updated ", text)
+
 
 if __name__ == "__main__":
     unittest.main()

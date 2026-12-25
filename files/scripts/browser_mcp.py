@@ -60,6 +60,9 @@ MANAGED_TOML_NAMES.add("chrome-devtools-mcp")
 TOML_TABLE_RE = re.compile(
     r"""^\s*\[\s*(?:mcp_servers|"mcp_servers"|'mcp_servers')\s*\.\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*\]\s*(?:#.*)?$"""
 )
+TOML_DOTTED_KEY_RE = re.compile(
+    r"""^\s*(?:mcp_servers|"mcp_servers"|'mcp_servers')\s*\.\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_-]+))\s*(?:\.|=)"""
+)
 
 
 class SetupError(Exception):
@@ -139,7 +142,7 @@ def render_json_config(path: Path, choice: str) -> bytes | None:
 
 
 def toml_managed_table(line: str) -> str | None:
-    match = TOML_TABLE_RE.match(line)
+    match = TOML_TABLE_RE.match(line) or TOML_DOTTED_KEY_RE.match(line)
     if not match:
         return None
     return next(name for name in match.groups() if name is not None)
@@ -147,11 +150,16 @@ def toml_managed_table(line: str) -> str | None:
 
 def validate_codex_config(path: Path, content: str) -> None:
     # ASHARIF 2026-12-03: TOML parsing also catches duplicates expressed through dotted keys.
-    if sys.version_info >= (3, 11):
+    parser = tomllib
+    if parser is None:
         try:
-            tomllib.loads(content)
-        except tomllib.TOMLDecodeError as exc:
-            raise SetupError(f"{path} has invalid TOML: {exc}") from exc
+            import tomli as parser  # type: ignore[no-redef]
+        except ImportError:
+            return
+    try:
+        parser.loads(content)
+    except parser.TOMLDecodeError as exc:
+        raise SetupError(f"{path} has invalid TOML: {exc}") from exc
 
 
 def render_codex_config(path: Path, choice: str) -> bytes | None:
@@ -332,6 +340,8 @@ def setup(repo_root: Path, choice: str | None, *, yes: bool = False) -> int:
         + "\n"
     ).encode("utf-8")
 
+    mcp_existed = mcp_path.exists()
+    codex_existed = codex_path.exists()
     if mcp_data is None:
         mcp_path.unlink(missing_ok=True)
     else:
@@ -346,8 +356,11 @@ def setup(repo_root: Path, choice: str | None, *, yes: bool = False) -> int:
         atomic_write(codex_path, codex_data)
     atomic_write(state_path, state_data)
     print(f"Browser MCP selection saved: {choice}")
-    print(f"Updated {mcp_path}")
-    print(f"Updated {codex_path}")
+    for path, data, existed in ((mcp_path, mcp_data, mcp_existed), (codex_path, codex_data, codex_existed)):
+        if data is not None:
+            print(f"Updated {path}")
+        elif existed:
+            print(f"Removed {path}")
     print("Reload the coding client; Codex loads project MCP settings only for trusted checkouts.")
     print("No browser or MCP process was started.")
     return 0

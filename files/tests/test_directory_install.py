@@ -516,6 +516,16 @@ class DirectoryInstallTests(unittest.TestCase):
         self.assertTrue((moved_parent / destination.name).is_dir())
         self.assertFalse((redirected_parent / destination.name).exists())
 
+    def test_windows_rename_buffer_is_at_least_sizeof_struct_for_one_char_name(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows-only FILE_RENAME_INFORMATION layout")
+        import ctypes
+        api = self.require_installer()
+        encoded = "a".encode("utf-16-le")
+        size = max(ctypes.sizeof(api._WindowsFileRenameInfo), api._WindowsFileRenameInfo.FileName.offset + len(encoded))
+        self.assertGreaterEqual(size, ctypes.sizeof(api._WindowsFileRenameInfo))
+        self.assertEqual(len(encoded), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
