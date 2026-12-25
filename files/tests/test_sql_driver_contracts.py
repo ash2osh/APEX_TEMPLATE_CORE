@@ -236,8 +236,8 @@ class BackupDbTriggerSequenceSqlTests(unittest.TestCase):
     def test_manifest_counts_use_the_same_predicates_per_type(self) -> None:
         manifest = self.source[self.source.index("SPOOL database/&&spool_schema/&&manifest_file"):]
         for object_type, scope in (
-            ("SEQUENCE", "tables"), ("TABLE", "tables"), ("TRIGGER", "tables"),
-            ("FUNCTION", "code"), ("PACKAGE", "code"), ("PACKAGE BODY", "code"), ("PROCEDURE", "code"),
+            ("INDEX", "tables"), ("MATERIALIZED VIEW", "tables"), ("SEQUENCE", "tables"), ("TABLE", "tables"), ("TRIGGER", "tables"),
+            ("TYPE", "code"), ("TYPE BODY", "code"), ("FUNCTION", "code"), ("PACKAGE", "code"), ("PACKAGE BODY", "code"), ("PROCEDURE", "code"),
             ("SYNONYM", "code"), ("TRIGGER", "code"), ("VIEW", "code"),
         ):
             with self.subTest(type=object_type, scope=scope):
@@ -281,14 +281,80 @@ class BackupDbTriggerSequenceSqlTests(unittest.TestCase):
         note = after_manifest[after_manifest.index("SPOOL OFF"):]
         self.assertIn("'NOTE: not in this copy, '", note)
         self.assertNotIn("SPOOL database", note)
-        for object_type, scope in (("TYPE", "code"), ("TYPE BODY", "code"), ("MATERIALIZED VIEW", "tables"), ("INDEX", "tables")):
+        for object_type in ("CLUSTER", "JOB", "OPERATOR", "JAVA SOURCE", "MLE MODULE", "OBJECT TABLE", "VECTOR INDEX"):
             with self.subTest(type=object_type):
-                self.assertRegex(note, rf"'{scope}'[^;]*'{object_type}'")
+                self.assertIn(f"'{object_type}'", note)
+        for object_type in ("TYPE", "TYPE BODY", "MATERIALIZED VIEW", "INDEX"):
+            with self.subTest(type=object_type):
+                self.assertNotIn(f"'{object_type}'", note, "it is mirrored now")
         self.assertIn("ON OVERFLOW TRUNCATE", note)
         self.assertIn("'&&object_prefixes' IN ('*', '%')", note)
 
+    def _export(self, folder: str) -> str:
+        found = [select for select in generated_driver_selects(self.source) if f"/&&spool_schema/{folder}/" in select]
+        self.assertEqual(1, len(found), folder)
+        return found[0]
+
+    def _count(self, object_type: str) -> str:
+        manifest = self.source[self.source.index("SPOOL database/&&spool_schema/&&manifest_file"):]
+        found = re.search(rf"(?s)SELECT '{object_type}'.*?(?=\n  UNION ALL|\n\)\nWHERE)", manifest)
+        self.assertIsNotNone(found, object_type)
+        return found.group(0)
+
+    @staticmethod
+    def _conditions(sql: str, alias: str) -> set[str]:
+        """The one-line conditions on the dictionary view, whatever alias the query gives it."""
+        lines = [re.sub(rf"\b{alias}\.", "x.", " ".join(line.split())) for line in sql.splitlines()]
+        return {line.removeprefix("AND ").removeprefix("WHERE ") for line in lines if "x." in line and "configured_prefixes" not in line and "SPOOL" not in line}
+
+    def test_tables_that_oracle_keeps_for_an_index_or_a_materialized_view_are_not_project_tables(self) -> None:
+        # GET_DDL fails on an IOT_OVERFLOW segment, which ended the whole backup of a schema that has one.
+        for name, sql in (("export", self._export("tables")), ("count", self._count("TABLE"))):
+            with self.subTest(query=name):
+                self.assertIn("NVL(t.iot_type, 'IOT') = 'IOT'", sql)
+                self.assertIn("t.secondary = 'N'", sql)
+                self.assertIn("t.table_name NOT LIKE 'VECTOR$%$%$%'", sql)
+                self.assertIn("m.container_name = t.table_name AND m.build_mode <> 'PREBUILT'", sql)
+        self.assertEqual(self._conditions(self._export("tables"), "t") - {"LOWER('&&object_scope') = 'tables'"}, self._conditions(self._count("TABLE"), "t"))
+
+    def test_indexes_leave_out_what_their_table_or_oracle_brings_with_it(self) -> None:
+        export, count = self._export("indexes"), self._count("INDEX")
+        for name, sql in (("export", export), ("count", count)):
+            with self.subTest(query=name):
+                for condition in ("i.generated = 'N'", "i.secondary = 'N'", "i.dropped = 'NO'", "i.index_type NOT IN ('LOB', 'IOT - TOP', 'VECTOR')",
+                                  "c.index_name = i.index_name", "INSTR(i.table_name, configured_prefixes.object_prefix) = 1",
+                                  "INSTR(i.index_name, configured_prefixes.object_prefix) = 1"):
+                    self.assertIn(condition, sql)
+        self.assertEqual(self._conditions(export, "i") - {"LOWER('&&object_scope') = 'tables'", "ORDER BY x.index_name;"} - self._select_lines(export, "i"),
+                         self._conditions(count, "i"))
+        self.assertIn("i.visibility", export, "GET_DDL shows an invisible index as a visible one")
+
+    @staticmethod
+    def _select_lines(sql: str, alias: str) -> set[str]:
+        head = sql[:sql.index("\nFROM ")]
+        return BackupDbTriggerSequenceSqlTests._conditions(head, alias)
+
+    def test_materialized_views_leave_out_storage_that_changes_by_itself(self) -> None:
+        export = self._export("materialized_views")
+        self.assertIn("SEGMENT CREATION (IMMEDIATE|DEFERRED)", export)
+        self.assertIn("''(--[^'' || CHR(10) || '']*)'' || CHR(59) || ''[[:space:]]*$''", export, "a last line comment, as for views")
+        self.assertIn("SESSION_TRANSFORM, 'TABLESPACE', FALSE, 'MATERIALIZED_VIEW'", self.source)
+
+    def test_a_type_that_was_altered_is_one_object(self) -> None:
+        # ALL_OBJECTS has a row for every version of a type; only the current one has no subobject name.
+        types = [s for s in generated_driver_selects(self.source) if "/&&spool_schema/types/" in s]
+        self.assertEqual(2, len(types))
+        for sql in (*types, self._count("TYPE"), self._count("TYPE BODY")):
+            for condition in ("subobject_name IS NULL", "generated = 'N'", "NOT LIKE 'SYS\\_PLSQL\\_%' ESCAPE '\\'", "NOT LIKE 'SYSTP%=='"):
+                self.assertIn(condition, sql)
+
+    def test_the_unsafe_name_check_covers_the_new_types(self) -> None:
+        check = self.source[:self.source.index("SPOOL scripts/_backup_db_driver_")]
+        for text in ("'TYPE', 'TYPE BODY'", "'MATERIALIZED VIEW'", "FROM all_indexes i", "NOT LIKE 'SYSTP%=='"):
+            self.assertIn(text, check)
+
     def test_views_are_exported_with_the_semicolon_outside_a_last_line_comment(self) -> None:
-        view = next(s for s in generated_driver_selects(self.source) if "views/" in s)
+        view = self._export("views")
         self.assertIn("REGEXP_REPLACE(DBMS_METADATA.GET_DDL(''VIEW''", view)
         self.assertIn("''(--[^'' || CHR(10) || '']*)'' || CHR(59) || ''[[:space:]]*$''", view)
 
@@ -296,6 +362,7 @@ class BackupDbTriggerSequenceSqlTests(unittest.TestCase):
         for folder, meta_type, source_type in (
             ("packages/", "PACKAGE_SPEC", "PACKAGE"), ("packages/", "PACKAGE_BODY", "PACKAGE BODY"),
             ("procedures/", "PROCEDURE", "PROCEDURE"), ("functions/", "FUNCTION", "FUNCTION"),
+            ("types/", "TYPE_SPEC", "TYPE"), ("types/", "TYPE_BODY", "TYPE BODY"),
         ):
             with self.subTest(type=meta_type):
                 select = next(s for s in generated_driver_selects(self.source)

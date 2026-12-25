@@ -10,13 +10,13 @@ import sys
 # TRIGGER is in both scopes: the tables scope exports the triggers on its tables
 # and the code scope the rest. Each scope's manifest counts its own files only.
 SCOPE_TYPES: dict[str, tuple[str, ...]] = {
-    "tables": ("SEQUENCE", "TABLE", "TRIGGER"),
-    "code": ("FUNCTION", "PACKAGE", "PACKAGE BODY", "PROCEDURE", "SYNONYM", "TRIGGER", "VIEW"),
+    "tables": ("INDEX", "MATERIALIZED VIEW", "SEQUENCE", "TABLE", "TRIGGER"),
+    "code": ("FUNCTION", "PACKAGE", "PACKAGE BODY", "PROCEDURE", "SYNONYM", "TRIGGER", "TYPE", "TYPE BODY", "VIEW"),
 }
 
 SCOPE_DIRECTORIES: dict[str, tuple[str, ...]] = {
-    "tables": ("tables", "triggers", "sequences"),
-    "code": ("views", "packages", "procedures", "functions", "triggers", "synonyms"),
+    "tables": ("tables", "triggers", "sequences", "indexes", "materialized_views"),
+    "code": ("views", "packages", "procedures", "functions", "triggers", "synonyms", "types"),
 }
 
 MAX_COUNT = 9223372036854775807  # 2^63 - 1
