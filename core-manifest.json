@@ -621,7 +621,7 @@
     },
     {
       "path": "tests/test_clean_project.py",
-      "sha256": "db4868dcc794d8f7a5237e6c83f2bab74c0f5387101110e3e562f28fde236f5d",
+      "sha256": "1846a8ffc1049e3b6e4a61b034768a73e501acd4d3a03abc74af2e24b888c86a",
       "executable": false
     },
     {
@@ -841,7 +841,7 @@
     },
     {
       "path": "tests/test_release_includes.py",
-      "sha256": "8abd4a8a7a8cb5bd38e2de141986e6ec5d9c49f434374672601825f2dda2a41b",
+      "sha256": "765de8bc3dbd897213a4ac131421240de31d65434732f25acde1ef614ac8b785",
       "executable": false
     },
     {

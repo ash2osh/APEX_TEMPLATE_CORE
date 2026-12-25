@@ -52,7 +52,7 @@ class CleanProjectTests(unittest.TestCase):
     def git(self, root: Path, *args: str) -> str:
         return subprocess.run(
             ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", *args],
-            check=True, capture_output=True, stdin=subprocess.DEVNULL, text=True).stdout.strip()
+            check=True, capture_output=True, stdin=subprocess.DEVNULL, text=True, encoding="utf-8").stdout.strip()
 
     def commit(self, root: Path, message: str) -> None:
         self.git(root, "add", "-A")
@@ -96,7 +96,7 @@ class CleanProjectTests(unittest.TestCase):
         self.assertFalse((self.project / "tests").exists())
         self.assertEqual(head, self.git(self.project, "rev-parse", "HEAD"))
         self.assertTrue(all(line.startswith("D  ") for line in subprocess.run(
-            ["git", "-C", str(self.project), "status", "--porcelain"], capture_output=True, text=True, check=True, stdin=subprocess.DEVNULL).stdout.splitlines()))
+            ["git", "-C", str(self.project), "status", "--porcelain"], capture_output=True, text=True, encoding="utf-8", check=True, stdin=subprocess.DEVNULL).stdout.splitlines()))
         self.commit(self.project, "clean")
         code, output = self.run_clean("--apply")
         self.assertEqual(0, code)

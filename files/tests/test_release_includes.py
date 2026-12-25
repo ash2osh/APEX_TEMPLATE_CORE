@@ -162,7 +162,7 @@ class ReleaseIncludeTests(unittest.TestCase):
         from scripts import release_git
 
         bundle = self._bundle()
-        git = lambda *args: subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True, stdin=subprocess.DEVNULL, text=True).stdout.strip()  # noqa: E731
+        git = lambda *args: subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True, stdin=subprocess.DEVNULL, text=True, encoding="utf-8").stdout.strip()  # noqa: E731
         git("init", "-q")
         git("config", "user.name", "t")
         git("config", "user.email", "t@example.invalid")
