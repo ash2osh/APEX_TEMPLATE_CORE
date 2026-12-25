@@ -373,6 +373,7 @@ class EnvironmentReportTextTests(unittest.TestCase):
             }
 
         env = {
+            "DB_ENVIRONMENT": "development",
             "CODE_SQLCL_CONNECTION": "dev_conn",
             "CODE_SCHEMA": "APP",
             "CODE_EXPECTED_USER": "APP",

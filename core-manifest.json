@@ -626,7 +626,7 @@
     },
     {
       "path": "tests/test_compare_schema.py",
-      "sha256": "34798dc4d4b433018808db2103ccf143b74c5f4948ac3894b3816fb2d8254b5f",
+      "sha256": "ac5d7a962080b32c0fe88c1370079d5a7e03e15b9cd03bdce3d11500bd5e4aed",
       "executable": false
     },
     {
