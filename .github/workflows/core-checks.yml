@@ -36,3 +36,44 @@ jobs:
         run: |
           python sync_core.py refresh
           git diff --exit-code -- core-manifest.json files/
+
+  # The tests under files/ run only inside a template, so a pull request lays files/ over each public template and
+  # runs that template's suite (as its `offline` job does). A template branch with the same name is preferred.
+  templates:
+    name: template suite (${{ matrix.template }})
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        template: [APEX_PROJECT_TEMPLATE_26_1, APEX_PROJECT_TEMPLATE_TEAM_26_2]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Lay files/ over the template
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+          TEMPLATE: ${{ matrix.template }}
+        run: |
+          url="https://github.com/ash2osh/$TEMPLATE.git"
+          ref=main
+          if git ls-remote --exit-code --heads "$url" "refs/heads/$HEAD_REF" > /dev/null; then
+            ref="$HEAD_REF"
+          fi
+          echo "template branch: $ref"
+          git clone --quiet --depth 1 --branch "$ref" "$url" "$RUNNER_TEMP/template"
+          cp -a files/. "$RUNNER_TEMP/template/"
+      - name: Template tests
+        env:
+          CI_TEST_JOBS: '4'
+          CI_FORBID_SKIP: 'PowerShell .*(not installed|required)|needs PowerShell|requires PowerShell|no PowerShell found'
+        run: |
+          python3 -m pip install --disable-pip-version-check --no-input 'ruff>=0.5'
+          cd "$RUNNER_TEMP/template"
+          python3 scripts/ci_run_tests.py

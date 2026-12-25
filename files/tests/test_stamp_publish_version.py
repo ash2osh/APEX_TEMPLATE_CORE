@@ -101,6 +101,80 @@ class StampPublishVersionTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(after, source)
 
+    def test_ignores_version_and_name_lines_inside_fenced_blocks(self) -> None:
+        source = (
+            HEADER
+            + "    source: ```\n"
+            + '    version: "fake-inside-fence"\n'
+            + '    name: "fake-name"\n'
+            + "    ```\n"
+            + '    version: "1.0 [OLD-2026-01-01r001]"\n'
+            + BODY
+        )
+        result, after = self.stamp(source, "ASHARIF", "2026-12-25")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('    version: "fake-inside-fence"\n', after)
+        self.assertIn('    version: "1.0 [ASHARIF-2026-12-25r001]"\n', after)
+
+    def test_backticks_inside_a_value_or_comment_do_not_open_a_fence(self) -> None:
+        for name in (
+            '    name: "Demo ``` x"\n',
+            '    name: Sample\n    // examples use ```sql\n',
+            '    name: "a: ```"\n',
+            '    name: Sample\n    comments: see ``` here\n',
+        ):
+            with self.subTest(name=name):
+                source = "app SAMPLE (\n" + name + '    version: "1.0"\n' + BODY
+                result, after = self.stamp(source)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(after, source.replace('"1.0"', '"1.0 [ASHARIF-2026-09-26r001]"'))
+
+    def test_a_fence_that_starts_a_line_or_a_value_still_hides_its_lines(self) -> None:
+        for opener in ("    source: ```sql\n", "    source:\n        ```\n", "  a-b.c:```\n"):
+            with self.subTest(opener=opener):
+                source = HEADER + opener + "    version: fake\n        ```\n" + BODY
+                result, after = self.stamp(source)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("    version: fake\n", after)
+                self.assertIn('    name: Sample\n    version: "Release 1.0 [', after)
+
+    def test_only_a_newline_ends_a_line_and_offsets_stay_exact(self) -> None:
+        from scripts.stamp_publish_version import find_version_lines, iter_unfenced_lines
+
+        for separator in ("\x0b", "\x0c", "\x85", "\u2028"):
+            for newline in ("\n", "\r\n"):
+                with self.subTest(separator=separator, newline=newline):
+                    value = f'"a{separator}b"'
+                    source = newline.join(("app X (", f"    version: {value}", ")", ""))
+                    (start, end, raw), = find_version_lines(source)
+                    self.assertEqual(raw, value)
+                    self.assertEqual(source[start:end], f"    version: {value}")
+                    self.assertEqual(3, len([line for _s, _e, line in iter_unfenced_lines(source) if line]))
+
+    def test_every_key_form_the_grammar_allows_opens_a_fence(self) -> None:
+        for opener in (
+            '    "k": ```sql\n',
+            "    9lives: ```\n",
+            "    $k: ```\n",
+            "    /* c */ source: ```\n",
+            "    /* a */ /* b */ \"a \\\" b\":```\n",
+        ):
+            with self.subTest(opener=opener):
+                payload = opener + "    version: fake\n    name: Fake\n        ```\n"
+                source = "app SAMPLE (\n" + payload + '    name: Sample\n    version: "1.0"\n' + BODY
+                result, after = self.stamp(source)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(after, source.replace('"1.0"', '"1.0 [ASHARIF-2026-09-26r001]"'))
+
+    def test_a_commented_key_or_value_still_does_not_open_a_fence(self) -> None:
+        for line in ('    /* c */ name: "a: ```"\n', '    // "k": ```\n', '    /* c */ // k: ```\n',
+                     '    /* a */ name: "x */ ```"\n'):
+            with self.subTest(line=line):
+                source = "app SAMPLE (\n" + line + '    version: "1.0"\n' + BODY
+                result, after = self.stamp(source)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(after, source.replace('"1.0"', '"1.0 [ASHARIF-2026-09-26r001]"'))
+
 
 if __name__ == "__main__":
     unittest.main()

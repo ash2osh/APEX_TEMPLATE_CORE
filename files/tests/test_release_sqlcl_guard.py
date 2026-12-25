@@ -335,6 +335,95 @@ class FinishedStepTests(unittest.TestCase):
         )
         self.assertEqual(finished, set())
 
+    def test_drivers_restore_termout_echo_and_serveroutput_before_markers(self) -> None:
+        from scripts import release_base, release_drivers
+        from scripts.db_targets import Target
+
+        target = Target("staging", "STG_CONN", "APP", "APP", "staging")
+        with tempfile.TemporaryDirectory() as tmp:
+            step_path = Path(tmp) / "001.sql"
+            step_path.write_text("SET TERMOUT OFF\nSET SERVEROUTPUT OFF\nCREATE TABLE t (id NUMBER);\n", encoding="utf-8")
+            step = release_base.BundleStep("ddl", "APP", "01-ddl/001.sql", step_path)
+            batch_sql = release_drivers._render_batch_apply_driver(target, [step])
+            self.assertIn("SET TERMOUT ON\nSET ECHO OFF\nPROMPT RELEASE_STEP_END:01-ddl/001.sql", batch_sql)
+            self.assertIn("SET TERMOUT ON\nSET ECHO OFF\nPROMPT RELEASE_BATCH_APPLIED", batch_sql)
+            post_sql = "\n".join(release_drivers._post_apply_lines(target, []))
+            self.assertIn("SET TERMOUT ON\nSET ECHO OFF\nSET FEEDBACK OFF\nSET SERVEROUTPUT ON SIZE UNLIMITED", post_sql)
+            vpath = Path(tmp) / "v.sql"
+            vpath.write_text("SET TERMOUT OFF\nSELECT 1 FROM DUAL;\n", encoding="utf-8")
+            vstep = release_base.BundleStep("verify", "APP", "04-verify/v.sql", vpath)
+            verify_sql = release_drivers._render_verify_driver(target, [vstep])
+            self.assertIn("SET TERMOUT ON\nSET ECHO OFF\nPROMPT RELEASE_VERIFY_END:04-verify/v.sql", verify_sql)
+            self.assertIn("SET TERMOUT ON\nSET ECHO OFF\nPROMPT RELEASE_VERIFY_OK", verify_sql)
+
+    def test_patch_base_guard_uses_length2_for_clob_slicing(self) -> None:
+        from scripts import release_base, release_drivers
+        from scripts.db_targets import Target
+
+        target = Target("staging", "STG_CONN", "APP", "APP", "staging")
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "p.sql"
+            p.write_text("CREATE OR REPLACE PROCEDURE p AS BEGIN NULL; END;\n/\n", encoding="utf-8")
+            step = release_base.BundleStep("code", "APP", "02-code/p.sql", p, "PROCEDURE", "P", "patch")
+            guard = "\n".join(release_drivers._patch_base_guard_lines(target, step, "CREATE OR REPLACE PROCEDURE p AS BEGIN NULL; END;\n"))
+            self.assertIn("DBMS_LOB.SUBSTR(l_raw, LEAST(8000, l_len - l_off), l_pos + l_off);", guard)
+            self.assertIn("LENGTH2(l_chunk)", guard)
+            self.assertNotIn("LENGTH(l_chunk)", guard)
+            self.assertNotIn("SUBSTR(l_chunk, 1, l_take)", guard)
+            self.assertNotIn("l_take", guard)
+
+
+class ShortStartDirectiveTests(unittest.TestCase):
+    """STA and STAR are commands only where SQLcl starts a new command; inside a statement they are names."""
+
+    NAMES = (
+        "CREATE TABLE t (\n  id NUMBER,\n  star NUMBER(1)\n);\n",
+        "CREATE TABLE t (\r\n  id NUMBER,\r\n  sta VARCHAR2(10),\r\n  star NUMBER\r\n);\r\n",
+        "SELECT id,\n  star rating\nFROM t;\n",
+        "BEGIN\n  UPDATE t SET\n  star = 1;\nEND;\n/\n",
+        "DECLARE\n  sta NUMBER;\nBEGIN\n  sta := 1;\nEND;\n/\n",
+    )
+    COMMANDS = (
+        "star file.sql\n",
+        "sta file.sql\n",
+        "  STAR file.sql\n",
+        "CREATE TABLE t (id NUMBER);\nstar file.sql\n",
+        "BEGIN NULL; END;\n/\nsta file.sql\n",
+        "-- note\n/* note */\nsta file.sql\n",
+        "CREATE TABLE t (id NUMBER);\nstart file.sql\n",
+    )
+
+    def test_column_and_variable_names_are_accepted(self) -> None:
+        for includes_allowed in (False, True):
+            for sql in self.NAMES:
+                with self.subTest(sql=sql, includes_allowed=includes_allowed):
+                    step = _step("ddl")
+                    release._check_bundle_contents(
+                        [step], [], step_texts={step.rel_file: sql}, includes_allowed=includes_allowed)
+
+    def test_short_script_commands_are_still_refused(self) -> None:
+        for includes_allowed in (False, True):
+            for sql in self.COMMANDS:
+                with self.subTest(sql=sql, includes_allowed=includes_allowed):
+                    step = _step("ddl")
+                    with self.assertRaises(release.ReleaseError) as caught:
+                        release._check_bundle_contents(
+                            [step], [], step_texts={step.rel_file: sql}, includes_allowed=includes_allowed)
+                    self.assertIn("cannot be included" if includes_allowed else "nested SQLcl", str(caught.exception))
+
+    def test_a_file_the_splitter_cannot_read_is_refused_under_its_own_name(self) -> None:
+        from scripts.release_manifest import _scan_sql_text
+
+        sql = "CREATE TABLE t (\n  star NUMBER,\n@x\n);\n"
+        _scan_sql_text(sql)
+        step = _step("ddl")
+        for includes_allowed in (False, True):
+            with self.subTest(includes_allowed=includes_allowed), self.assertRaises(release.ReleaseError) as caught:
+                release._check_bundle_contents(
+                    [step], [], step_texts={step.rel_file: sql}, includes_allowed=includes_allowed)
+            self.assertIn(step.rel_file, str(caught.exception))
+            self.assertNotIn("release file line", str(caught.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -56,8 +56,15 @@ DECLARE
   END mend_cut_lines;
 BEGIN
   l_ddl := DBMS_METADATA.GET_DDL('&1', '&2', '&&target_schema');
+  IF '&1' = 'TYPE_SPEC' THEN
+    l_ddl := REPLACE(
+      l_ddl,
+      CHR(10) || ' ALTER TYPE "' || UPPER('&&target_schema') || '"."' || '&2' || '" ',
+      CHR(10) || '/' || CHR(10) || 'ALTER TYPE "' || UPPER('&&target_schema') || '"."' || '&2' || '" '
+    );
+  END IF;
   mend_cut_lines(l_ddl, UPPER('&&target_schema'),
-                 CASE '&1' WHEN 'PACKAGE_SPEC' THEN 'PACKAGE' ELSE REPLACE('&1', '_', ' ') END, '&2');
+                 CASE '&1' WHEN 'PACKAGE_SPEC' THEN 'PACKAGE' WHEN 'TYPE_SPEC' THEN 'TYPE' ELSE REPLACE('&1', '_', ' ') END, '&2');
   :mirror_ddl := l_ddl;
 END;
 /

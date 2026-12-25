@@ -329,9 +329,14 @@ class GatedSessions:
         self._started += 1
         telemetry["processStarts"] += 1
         telemetry["connectionAttempts"] += 1
+        startup_started = time.monotonic()
         process = _GatedProcess(connection, held, self._root / f"session-{self._started:03d}", environment)
         self._processes[connection] = process
         if process.ready(deadline):
+            telemetry["sessionsEstablished"] = telemetry.get("sessionsEstablished", 0) + 1
+            telemetry["startupSeconds"] = round(
+                telemetry.get("startupSeconds", 0.0) + max(0.0, time.monotonic() - startup_started), 3
+            )
             return process
         self._forget(connection)
         return None

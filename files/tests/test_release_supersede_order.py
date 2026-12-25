@@ -647,5 +647,43 @@ class SupersedeOrderTests(unittest.TestCase):
         self.assertIn("NOTE: APP_CODE.PKG_B (PACKAGE BODY) was last deployed by rel-v1/02-code/b.sql", err)
         self.assertIn('"supersedes": [{"bundle": "rel-v1", "file": "02-code/b.sql"}]', err)
 
+    def test_collect_preserves_supersedes_and_superseded_by_links(self) -> None:
+        state = self._read_state()
+        state["envs"]["dev"]["objects"]["PACKAGE BODY:PKG_B"] = {"source": tr.DEV_PKG_SOURCE.replace("ORDERS_PKG", "PKG_B")}
+        self._write_state(state)
+        self._bundle("rel-old", [PKG_B])
+        self._bundle("rel-mid", [PKG_B])
+        self._bundle("rel-new", [PKG_B])
+        mid_path = self.root / "releases" / "rel-mid" / "release.json"
+        mid = json.loads(mid_path.read_text(encoding="utf-8"))
+        mid["code"][0]["supersedes"] = [{"bundle": "rel-old", "file": "02-code/b.sql"}]
+        mid["code"][0]["supersededBy"] = {"bundle": "rel-new", "file": "02-code/b.sql"}
+        mid_path.write_text(json.dumps(mid, indent=2) + "\n", encoding="utf-8")
+        code, _, err = self._run_cli([
+            "collect", "rel-mid", "--from", "dev", "--schema", "APP_CODE",
+            "--object", "PACKAGE_BODY:PKG_B", "--mode", "replace",
+        ])
+        self.assertEqual(code, 0, err)
+        updated = json.loads(mid_path.read_text(encoding="utf-8"))
+        self.assertEqual(updated["code"][0]["supersedes"], [{"bundle": "rel-old", "file": "02-code/b.sql"}])
+        self.assertEqual(updated["code"][0]["supersededBy"], {"bundle": "rel-new", "file": "02-code/b.sql"})
+
+    def test_adopt_skips_superseded_code_step(self) -> None:
+        state = self._read_state()
+        pkg_src = tr.DEV_PKG_SOURCE.replace("ORDERS_PKG", "PKG_B")
+        state["envs"]["dev"]["objects"]["PACKAGE BODY:PKG_B"] = {"source": pkg_src}
+        state["envs"]["staging"]["objects"]["PACKAGE BODY:PKG_B"] = {"source": pkg_src}
+        self._write_state(state)
+        self._bundle("rel-old", [PKG_B])
+        self._bundle("rel-new", [PKG_B])
+        old_path = self.root / "releases" / "rel-old" / "release.json"
+        old = json.loads(old_path.read_text(encoding="utf-8"))
+        old["code"][0]["supersededBy"] = {"bundle": "rel-new", "file": "02-code/b.sql"}
+        old_path.write_text(json.dumps(old, indent=2) + "\n", encoding="utf-8")
+        code, out, err = self._run_cli(["adopt", "rel-old", "--env", "staging"])
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("skipped (superseded by rel-new/02-code/b.sql)", out)
+        self.assertNotIn("not proven: 02-code/b.sql", out)
+
 if __name__ == "__main__":
     unittest.main()

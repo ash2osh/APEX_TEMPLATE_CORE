@@ -215,6 +215,38 @@ class SchemaNormalizationTests(unittest.TestCase):
         alternative_target = definition("APP_STAGE", "Q", "VIEW", "CREATE VIEW APP_STAGE.Q AS SELECT q'[APP_DEV.'x',;\nΩ]' AS TXT FROM APP_STAGE.BASE")
         self.assertEqual(normalize_pair(alternative_source, alternative_target)[0], normalize_pair(alternative_source, alternative_target)[1])
 
+    def test_descending_and_signed_sequences_and_identity_start_with_match(self) -> None:
+        desc_a = definition("APP_DEV", "S_DESC", "SEQUENCE", "CREATE SEQUENCE APP_DEV.S_DESC INCREMENT BY -1 START WITH -10;")
+        desc_b = definition("APP_STAGE", "S_DESC", "SEQUENCE", "CREATE SEQUENCE APP_STAGE.S_DESC INCREMENT BY -1 START WITH -999;")
+        self.assertEqual(normalize_pair(desc_a, desc_b)[0], normalize_pair(desc_a, desc_b)[1])
+
+        pos_a = definition("APP_DEV", "S_POS", "SEQUENCE", "CREATE SEQUENCE APP_DEV.S_POS INCREMENT BY 1 START WITH +10;")
+        pos_b = definition("APP_STAGE", "S_POS", "SEQUENCE", "CREATE SEQUENCE APP_STAGE.S_POS INCREMENT BY 1 START WITH 50;")
+        self.assertEqual(normalize_pair(pos_a, pos_b)[0], normalize_pair(pos_a, pos_b)[1])
+
+        from scripts.schema_normalization import _normalize_identity_options
+        self.assertEqual(
+            _normalize_identity_options("INCREMENT BY -1 START WITH -5"),
+            _normalize_identity_options("INCREMENT BY -1 START WITH -50"),
+        )
+        self.assertEqual(
+            _normalize_identity_options("INCREMENT BY 1 START WITH LIMIT VALUE"),
+            _normalize_identity_options("INCREMENT BY 1 START WITH 10"),
+        )
+
+
+class IdentityStartValueTests(unittest.TestCase):
+    def test_every_form_of_the_start_value_is_dropped(self) -> None:
+        from scripts.schema_normalization import _normalize_identity_options
+
+        expected = _normalize_identity_options("INCREMENT BY: -1")
+        self.assertIn("SYMBOL:-", expected)
+        for start in ("5", ": 5", ": -5", "-5", "+5", ": +5", "LIMIT VALUE", ": LIMIT VALUE"):
+            for options in (f"START WITH {start}, INCREMENT BY: -1", f"START WITH{'' if start[0] == ':' else ' '}{start} INCREMENT BY: -1"):
+                with self.subTest(options=options):
+                    normalized = _normalize_identity_options(options)
+                    self.assertEqual(tuple(item for item in normalized if item != "SYMBOL:,"), expected)
+
 
 if __name__ == "__main__":
     unittest.main()

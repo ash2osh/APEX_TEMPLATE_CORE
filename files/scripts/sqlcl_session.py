@@ -86,6 +86,7 @@ class SessionDispatchStats:
             "drivers": 0,
             "dispatchedDrivers": 0,
             "pooledDrivers": 0,
+            "gatedDrivers": 0,
             "oneShotDrivers": 0,
             "successfulDrivers": 0,
             "failedDrivers": 0,
@@ -104,7 +105,12 @@ class SessionDispatchStats:
             self._totals["drivers"] += 1
             if evidence.get("dispatched") is True:
                 self._totals["dispatchedDrivers"] += 1
-                self._totals["pooledDrivers" if mode == "pooled" else "oneShotDrivers"] += 1
+                if mode == "pooled":
+                    self._totals["pooledDrivers"] += 1
+                elif mode == "gated":
+                    self._totals["gatedDrivers"] += 1
+                else:
+                    self._totals["oneShotDrivers"] += 1
             successful = evidence.get("success") is True
             self._totals["successfulDrivers" if successful else "failedDrivers"] += 1
             for field in ("processStarts", "connectionAttempts", "sessionsEstablished", "resetAttempts"):
@@ -125,19 +131,26 @@ class SessionDispatchStats:
     def snapshot(self) -> dict:
         with self._lock:
             result = dict(self._totals)
-        if result["pooledDrivers"] and result["oneShotDrivers"]:
+        active_modes = [
+            name
+            for name, count in (
+                ("pooled", result["pooledDrivers"]),
+                ("gated", result["gatedDrivers"]),
+                ("one-shot", result["oneShotDrivers"]),
+            )
+            if count
+        ]
+        if len(active_modes) > 1:
             result["mode"] = "mixed"
-        elif result["pooledDrivers"]:
-            result["mode"] = "pooled"
-        elif result["oneShotDrivers"]:
-            result["mode"] = "one-shot"
+        elif active_modes:
+            result["mode"] = active_modes[0]
         else:
             result["mode"] = "none"
         result["processesStarted"] = result["processStarts"]
         result["scripts"] = result["dispatchedDrivers"]
         result["databaseSessions"] = (
             result["sessionsEstablished"]
-            if result["pooledDrivers"] and not result["oneShotDrivers"]
+            if (result["pooledDrivers"] or result["gatedDrivers"]) and not result["oneShotDrivers"]
             else None
         )
         return result

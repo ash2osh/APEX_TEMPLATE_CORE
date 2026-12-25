@@ -525,6 +525,27 @@ class ResetBlockTests(unittest.TestCase):
             "DEFINE lifecycle_user_hex = 41\nSELECT &&page FROM dual;\n-- &single is not defined\n"
         ))
 
+    @unittest.skipIf(os.name == "nt", "persistent sessions use POSIX named pipes; Windows runs one SQLcl per script")
+    def test_send_converts_broken_pipe_to_process_ended(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            run_dir = Path(temporary)
+            fifo = run_dir / "s0.sql"
+            fifo.write_text("", encoding="utf-8")
+            proc = object.__new__(sqlcl_pool.SqlclProcess)
+            proc.directory = run_dir
+            proc.batch_size = 10
+            proc.next_slot = 0
+            proc._slot = lambda n: run_dir / f"s{n}.sql"  # type: ignore[method-assign]
+            proc.alive = lambda: True  # type: ignore[method-assign]
+            with patch("scripts.sqlcl_pool.os.mkfifo"), \
+                    patch("scripts.sqlcl_pool.os.open", return_value=99), \
+                    patch("scripts.sqlcl_pool.os.set_blocking"), \
+                    patch("scripts.sqlcl_pool.select.select", return_value=([], [99], [])), \
+                    patch("scripts.sqlcl_pool.os.write", side_effect=BrokenPipeError("broken")), \
+                    patch("scripts.sqlcl_pool.os.close"):
+                with self.assertRaises(sqlcl_pool._ProcessEnded):
+                    proc._send("SELECT 1 FROM DUAL;\n", time.monotonic() + 5, timeout_seconds=5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

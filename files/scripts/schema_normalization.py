@@ -252,32 +252,42 @@ def _canonical_ddl(definition: ObjectDefinition, target_owner: str, *, generated
     if definition.key.object_type == "TYPE":
         owner_mapped = _remove_type_oid(owner_mapped)
     if definition.key.object_type == "SEQUENCE":
-        filtered = []
-        index = 0
-        while index < len(owner_mapped):
-            if index + 2 < len(owner_mapped) and owner_mapped[index].value == "START" and owner_mapped[index + 1].value == "WITH":
-                index += 4 if index + 3 < len(owner_mapped) and owner_mapped[index + 2].value == ":" else 3
-            else:
-                filtered.append(owner_mapped[index])
-                index += 1
-        owner_mapped = filtered
+        owner_mapped = _strip_start_with(owner_mapped)
     if owner_mapped and owner_mapped[-1].kind == "SYMBOL" and owner_mapped[-1].value == ";":
         owner_mapped.pop()
     return tuple(f"{token.kind}:{token.value}" for token in owner_mapped)
 
 
+def _strip_start_with(tokens: list[_Token]) -> list[_Token]:
+    filtered: list[_Token] = []
+    index = 0
+    while index < len(tokens):
+        if (
+            index + 2 < len(tokens)
+            and tokens[index].kind == "WORD"
+            and tokens[index].value == "START"
+            and tokens[index + 1].kind == "WORD"
+            and tokens[index + 1].value == "WITH"
+        ):
+            # An optional ':' (identity options), then an optional sign, then the value or LIMIT VALUE.
+            index += 2
+            for symbols in ({":"}, {"+", "-"}):
+                if index < len(tokens) and tokens[index].kind == "SYMBOL" and tokens[index].value in symbols:
+                    index += 1
+            if [(token.kind, token.value) for token in tokens[index:index + 2]] == [("WORD", "LIMIT"), ("WORD", "VALUE")]:
+                index += 2
+            else:
+                index += 1
+        else:
+            filtered.append(tokens[index])
+            index += 1
+    return filtered
+
+
 def _normalize_identity_options(value: str) -> tuple[str, ...] | str:
     try:
         tokens = _tokens(value)
-        filtered: list[_Token] = []
-        index = 0
-        while index < len(tokens):
-            if index + 2 < len(tokens) and tokens[index].value == "START" and tokens[index + 1].value == "WITH":
-                index += 4 if index + 3 < len(tokens) and tokens[index + 2].value == ":" else 3
-            else:
-                filtered.append(tokens[index])
-                index += 1
-        return tuple(f"{token.kind}:{token.value}" for token in filtered)
+        return tuple(f"{token.kind}:{token.value}" for token in _strip_start_with(tokens))
     except _LexError:
         return value
 

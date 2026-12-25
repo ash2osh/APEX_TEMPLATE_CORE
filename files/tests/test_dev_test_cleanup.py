@@ -513,7 +513,7 @@ class TestProjectCleanupContract(unittest.TestCase):
         })
         for sql in (
             "DROP TABLE DT_0123456789AB_OTHER",
-            "DROP TABLE DEMO.DT_0123456789AB_ITEMS",
+            "DROP TABLE OTHER.DT_0123456789AB_ITEMS",
             "DROP TABLE DT_0123456789AB_ITEMS CASCADE CONSTRAINTS",
             "DROP USER DEMO CASCADE",
         ):
@@ -601,7 +601,7 @@ class TestProjectCleanupContract(unittest.TestCase):
                     patch("scripts.path_utils.os.path.samefile", side_effect=samefile_with_windows_alias), \
                     patch("scripts.dev_test_cleanup.resolve_target", return_value=target), \
                     patch("scripts.dev_test_cleanup._capture_live_inventory", return_value=live), \
-                    patch("scripts.dev_test_runtime.read_rows", return_value=rows), \
+                    patch("scripts.dev_test_runtime.read_rows", return_value=rows) as read_rows_mock, \
                     patch("scripts.dev_test_checks.run_checks", side_effect=checks_runner):
                 plan = plan_cleanup(run, {})
                 self.assertEqual(plan["status"], "READY")
@@ -609,12 +609,79 @@ class TestProjectCleanupContract(unittest.TestCase):
                 first = cleanup_run(run, {}, runner=sqlcl_runner)
                 second = cleanup_run(run, {}, runner=sqlcl_runner)
 
+            self.assertTrue(all(call.kwargs.get("full_identity") is True for call in read_rows_mock.call_args_list))
             self.assertEqual(first["status"], "COMPLETE")
             self.assertTrue(first["postconditionsPassed"])
             self.assertEqual(second["status"], "COMPLETE")
             self.assertEqual(len(step_calls), 1)
             self.assertEqual(retained_order_lines, set())
             self.assertEqual(check_calls, [["rows-absent"], ["rows-absent"], ["rows-absent"]])
+
+    def test_project_cleanup_accepts_rendered_object_tokens_quoted_owner_and_missing_semicolon(self) -> None:
+        from scripts.dev_test_cleanup import _validate_project_cleanup_sql
+
+        parsed_del = _validate_project_cleanup_sql(
+            'DELETE FROM "APP"."DT_ORDERS" WHERE id = :DEVTEST_ORDER_ID',
+            "APP",
+            {"DEVTEST_ORDER_ID"},
+            {"DT_ORDERS": "TABLE"},
+        )
+        self.assertEqual(parsed_del["kind"], "delete")
+        self.assertEqual(parsed_del["owner"], "APP")
+        self.assertEqual(parsed_del["name"], "DT_ORDERS")
+
+        parsed_drop = _validate_project_cleanup_sql(
+            'DROP TABLE "APP"."DT_ORDERS";',
+            "APP",
+            set(),
+            {"DT_ORDERS": "TABLE"},
+        )
+        self.assertEqual(parsed_drop["kind"], "drop")
+        self.assertEqual(parsed_drop["name"], "DT_ORDERS")
+
+        with self.assertRaises(ValueError):
+            _validate_project_cleanup_sql(
+                'DROP TABLE "OTHER"."DT_ORDERS";',
+                "APP",
+                set(),
+                {"DT_ORDERS": "TABLE"},
+            )
+        with self.assertRaises(ValueError):
+            _validate_project_cleanup_sql(
+                'DELETE FROM "OTHER"."DT_ORDERS" WHERE id = :DEVTEST_ORDER_ID;',
+                "APP",
+                {"DEVTEST_ORDER_ID"},
+                {"DT_ORDERS": "TABLE"},
+            )
+
+
+class QuotedIdentifierTests(unittest.TestCase):
+    """Oracle keeps the case of a quoted name, and the file is executed as written."""
+
+    def _validate(self, sql: str) -> dict:
+        from scripts.dev_test_cleanup import _validate_project_cleanup_sql
+
+        return _validate_project_cleanup_sql(sql, "APP", {"DEVTEST_ID"}, {"ORDERS": "TABLE"})
+
+    def test_quoted_names_that_are_not_upper_case_are_refused(self) -> None:
+        for sql in (
+            'DELETE FROM "app"."ORDERS" WHERE ID = :DEVTEST_ID',
+            'DELETE FROM APP."orders" WHERE ID = :DEVTEST_ID',
+            'DELETE FROM "Orders" WHERE ID = :DEVTEST_ID',
+            'DROP TABLE "app".ORDERS',
+            'DROP TABLE "APP"."Orders"',
+        ):
+            with self.subTest(sql=sql), self.assertRaisesRegex(ValueError, "quoted name"):
+                self._validate(sql)
+
+    def test_upper_case_quoted_and_unquoted_names_are_accepted(self) -> None:
+        for sql in (
+            'DELETE FROM "APP"."ORDERS" WHERE id = :devtest_id',
+            "delete from app.orders where ID = :DEVTEST_ID",
+            'drop table "APP".orders',
+        ):
+            with self.subTest(sql=sql):
+                self.assertEqual(("APP", "ORDERS"), (self._validate(sql)["owner"], self._validate(sql)["name"]))
 
 
 if __name__ == "__main__":

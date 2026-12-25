@@ -37,9 +37,10 @@ _IDENTIFIER = re.compile(r"[A-Z][A-Z0-9_$#]{0,127}\Z", re.ASCII)
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 _DROP_TYPES = frozenset({"TABLE", "VIEW", "PACKAGE", "PROCEDURE", "FUNCTION"})
 _DROP_ORDER = {"VIEW": 0, "PACKAGE": 1, "PROCEDURE": 2, "FUNCTION": 3, "TABLE": 4}
+_IDENT_PART = r'(?:"[A-Z][A-Z0-9_$#]{0,127}"|[A-Z][A-Z0-9_$#]{0,127})'
 _PROJECT_DELETE = re.compile(
-    r"\s*DELETE\s+FROM\s+(?:(?P<owner>[A-Z][A-Z0-9_$#]{0,127})\s*\.\s*)?"
-    r"(?P<name>[A-Z][A-Z0-9_$#]{0,127})\s+WHERE\s+(?P<predicates>.+?)\s*;?\s*\Z",
+    rf"\s*DELETE\s+FROM\s+(?:(?P<owner>{_IDENT_PART})\s*\.\s*)?"
+    rf"(?P<name>{_IDENT_PART})\s+WHERE\s+(?P<predicates>.+?)\s*;?\s*\Z",
     re.IGNORECASE | re.ASCII | re.DOTALL,
 )
 _PROJECT_PREDICATE = re.compile(
@@ -47,10 +48,21 @@ _PROJECT_PREDICATE = re.compile(
     re.IGNORECASE | re.ASCII,
 )
 _PROJECT_DROP = re.compile(
-    r"\s*DROP\s+(?P<type>TABLE|VIEW|PACKAGE|PROCEDURE|FUNCTION)\s+"
-    r"(?P<name>[A-Z][A-Z0-9_$#]{0,127})\s*;?\s*\Z",
+    rf"\s*DROP\s+(?P<type>TABLE|VIEW|PACKAGE|PROCEDURE|FUNCTION)\s+"
+    rf"(?:(?P<owner>{_IDENT_PART})\s*\.\s*)?(?P<name>{_IDENT_PART})\s*;?\s*\Z",
     re.IGNORECASE | re.ASCII,
 )
+
+
+def _unquote_identifier(token: str) -> str:
+    if len(token) >= 2 and token.startswith('"') and token.endswith('"'):
+        # The file is executed as written and Oracle keeps the case of a quoted name, so folding it here
+        # would check one object and then change another.
+        name = token[1:-1]
+        if name != name.upper():
+            raise ValueError(f"project cleanup quoted name must be written in upper case: {token}")
+        return name
+    return token.upper()
 
 
 def _same_root_relative_path(path: str, root: Path, expected: Path) -> bool:
@@ -75,8 +87,8 @@ def _validate_project_cleanup_sql(
         raise ValueError("project cleanup SQL is empty")
     delete = _PROJECT_DELETE.fullmatch(source)
     if delete:
-        owner = (delete.group("owner") or schema).upper()
-        name = delete.group("name").upper()
+        owner = _unquote_identifier(delete.group("owner")) if delete.group("owner") else schema.upper()
+        name = _unquote_identifier(delete.group("name"))
         if owner != schema.upper():
             raise ValueError("project cleanup cannot address another schema")
         raw_predicates = delete.group("predicates")
@@ -103,13 +115,16 @@ def _validate_project_cleanup_sql(
 
     drop = _PROJECT_DROP.fullmatch(source)
     if drop:
-        name = drop.group("name").upper()
+        owner = _unquote_identifier(drop.group("owner")) if drop.group("owner") else schema.upper()
+        if owner != schema.upper():
+            raise ValueError("project cleanup cannot address another schema")
+        name = _unquote_identifier(drop.group("name"))
         object_type = drop.group("type").upper()
         if declared_objects.get(name) != object_type:
             raise ValueError("project cleanup DROP must name an exact declared run fixture")
         return {
             "kind": "drop",
-            "owner": schema.upper(),
+            "owner": owner,
             "name": name,
             "type": object_type,
             "bindings": [],
@@ -444,15 +459,16 @@ def _project_program(
             source = _frozen_input_bytes(run, item["path"], item["sha256"]).decode("utf-8")
         except UnicodeError as error:
             raise ValueError("project cleanup SQL is not UTF-8") from error
+        rendered = render_object_tokens(source, check_context)
         operation = _validate_project_cleanup_sql(
-            source,
+            rendered,
             schema,
             recorded_bindings,
             contract["objects"],
         )
         operation.update({
             "index": index,
-            "source": source,
+            "source": rendered,
             "sha256": item["sha256"],
         })
         operations.append(operation)
@@ -520,6 +536,7 @@ def _verify_project_selector_keys(
             run,
             max_rows=2,
             runner=runner,
+            full_identity=True,
         )
         if result.get("count") != 1 or result.get("truncated") is not False:
             raise ValueError(f"project selector {selector['id']} no longer returns exactly one complete row")
@@ -1274,7 +1291,8 @@ def _cleanup_project(
                     )
                     step_id = f"project-{scenario_id}-{operation['index']:03d}"
                     step_scenario = SimpleNamespace(id="cleanup")
-                    step_sql = operation["source"].rstrip() + "\nCOMMIT;\n"
+                    step_body = operation["source"].rstrip().rstrip(";").rstrip()
+                    step_sql = f"{step_body};\nCOMMIT;\n"
                 else:
                     artifact = artifact_lookup.get((scenario_id, operation["name"], operation["type"]))
                     if artifact is None:

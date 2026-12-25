@@ -14,31 +14,44 @@ from pathlib import Path
 GENERATED_NAMES = frozenset({"default.json"})
 
 
+def validate_deployments(existing_app: Path) -> list[Path]:
+    """Return the entries of `existing_app/deployments`, refusing what an export cannot keep."""
+    existing = existing_app / "deployments"
+    if existing.is_symlink():
+        raise ValueError(f"deployments directory must not be a symbolic link: {existing}")
+    if not existing.is_dir():
+        return []
+
+    entries = sorted(existing.iterdir(), key=lambda path: path.name)
+    for source in entries:
+        if source.is_symlink():
+            raise ValueError(f"deployment descriptor must not be a symbolic link: {source}")
+        if source.is_dir():
+            raise ValueError(f"deployments/ subfolders are not kept by an export; move {source} out first")
+    return entries
+
+
+def preserve_deployments(existing_app: Path, staged_app: Path) -> None:
+    """Copy authored deployment files from `existing_app/deployments` into `staged_app/deployments`."""
+    entries = validate_deployments(existing_app)
+    staged = staged_app / "deployments"
+    for source in entries:
+        if source.name in GENERATED_NAMES or not source.is_file():
+            continue
+        staged.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, staged / source.name)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("existing_app", type=Path)
     parser.add_argument("staged_app", type=Path)
     args = parser.parse_args()
 
-    existing = args.existing_app / "deployments"
-    if existing.is_symlink():
-        parser.error(f"deployments directory must not be a symbolic link: {existing}")
-    if not existing.is_dir():
-        return 0
-
-    entries = sorted(existing.iterdir(), key=lambda path: path.name)
-    for source in entries:
-        if source.is_symlink():
-            parser.error(f"deployment descriptor must not be a symbolic link: {source}")
-        if source.is_dir():
-            parser.error(f"deployments/ subfolders are not kept by an export; move {source} out first")
-
-    staged = args.staged_app / "deployments"
-    for source in entries:
-        if source.name in GENERATED_NAMES or not source.is_file():
-            continue
-        staged.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, staged / source.name)
+    try:
+        preserve_deployments(args.existing_app, args.staged_app)
+    except ValueError as exc:
+        parser.error(str(exc))
     return 0
 
 

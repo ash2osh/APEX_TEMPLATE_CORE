@@ -171,6 +171,76 @@ class CleanProjectTests(unittest.TestCase):
         self.assertIn("tests/a1.py", self.files())
         self.assertNotIn("tests/a[1].py", self.files())
 
+    def test_nested_fixture_tree_is_kept_when_project_test_references_directory(self) -> None:
+        self.write(self.template, {
+            "tests/fixtures/apex_26_2/canonical_26_2/application.apx": "app\n",
+            "tests/fixtures/apex_26_2/canonical_26_2/.apex/apexlang.json": "{}\n",
+            "tests/fixtures/apex_26_2/canonical_26_2/pages/p00001.apx": "page\n",
+        })
+        self.commit(self.template, "nested fixture")
+        self.write(self.project, {
+            "tests/fixtures/apex_26_2/canonical_26_2/application.apx": "app\n",
+            "tests/fixtures/apex_26_2/canonical_26_2/.apex/apexlang.json": "{}\n",
+            "tests/fixtures/apex_26_2/canonical_26_2/pages/p00001.apx": "page\n",
+            "tests/test_mine.py": 'FIXTURE = "canonical_26_2"\n',
+        })
+        self.lock()
+        self.commit(self.project, "use nested fixture")
+        code, output = self.run_clean("--apply")
+        self.assertEqual(0, code, output)
+        files = self.files()
+        for rel in (
+            "tests/fixtures/apex_26_2/canonical_26_2/application.apx",
+            "tests/fixtures/apex_26_2/canonical_26_2/.apex/apexlang.json",
+            "tests/fixtures/apex_26_2/canonical_26_2/pages/p00001.apx",
+        ):
+            self.assertIn(rel, files)
+
+    def test_refuses_original_template_repo_even_with_lock_and_rejects_credentialed_manifest_upstream(self) -> None:
+        import json as _json
+
+        # Relative upstream in lock works via _normalize_source (resolved against cwd).
+        import os
+        rel_upstream = "../template"
+        self.write(self.project, {".template-lock.json": _json.dumps({
+            "schemaVersion": 1, "upstream": rel_upstream,
+            "commit": self.git(self.template, "rev-parse", "HEAD"),
+            "templateRef": "main", "files": {"scripts/team.sh": "0" * 64}})})
+        self.commit(self.project, "rel upstream")
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(self.project)
+            code, output = self.run_clean()
+        finally:
+            os.chdir(prev_cwd)
+        self.assertEqual(0, code, output)
+
+        # Credentialed manifest upstream when lock omits upstream is rejected.
+        manifest = _json.loads((self.project / "template-manifest.json").read_text(encoding="utf-8"))
+        manifest["upstream"] = "https://user:secret@example.invalid/repo.git"
+        self.write(self.project, {
+            "template-manifest.json": _json.dumps(manifest),
+            ".template-lock.json": _json.dumps({
+                "schemaVersion": 1,
+                "commit": self.git(self.template, "rev-parse", "HEAD"),
+                "templateRef": "main", "files": {"scripts/team.sh": "0" * 64}}),
+        })
+        self.commit(self.project, "cred upstream")
+        code, output = self.run_clean()
+        self.assertEqual(2, code, output)
+
+        # Original template repo (origin == manifest upstream) refused even with lock.
+        # An https pair, as production uses: a local path is stored with escaped backslashes in .git/config on
+        # Windows. The refusal comes before any fetch, so nothing goes on the network.
+        manifest["upstream"] = "https://example.invalid/template.git"
+        self.write(self.project, {"template-manifest.json": _json.dumps(manifest)})
+        self.commit(self.project, "orig template")
+        remotes = self.git(self.project, "remote").split()
+        self.git(self.project, "remote", "set-url" if "origin" in remotes else "add", "origin", manifest["upstream"])
+        code, output = self.run_clean()
+        self.assertEqual(2, code, output)
+        self.assertIn("original template", output)
+
 
 if __name__ == "__main__":
     unittest.main()

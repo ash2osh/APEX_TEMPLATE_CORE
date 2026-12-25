@@ -74,6 +74,11 @@ Exit codes for every command: 0 ok; 1 drift found, or refused before any write; 
 - `check` compares bytes, not the executable bit. Both templates' `.gitattributes` force LF on these file types, so a
   Windows checkout has the same bytes as Linux and `check` is valid there too.
 
+The core's own CI also tests `files/` inside the templates. On each pull request a `templates` job clones both public
+templates (the branch with the same name as the pull request's branch if the template has one, else `main`), copies
+`files/` over the clone and runs the template's `scripts/ci_run_tests.py`. The clone's `.core-stamp.json` is left as
+it is; the job does not run `check`.
+
 ## Next phases
 
 - Phase 2: merge the differing files into the core, so 26.1 and 26.2 take one version of each from `files/`. Scope

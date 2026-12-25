@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 
 from scripts import compare_schema
 from scripts.schema_catalog import ObjectDefinition, ObjectKey, SchemaInventory, SchemaSnapshot
@@ -326,6 +327,74 @@ class EnvironmentReportTextTests(unittest.TestCase):
         self.assertNotIn("PUBLIC.S1", text)
         self.assertIn("- synonyms: 1200", compare_schema.render_environment_report(report, "markdown"))
         self.assertIn("PUBLIC.S1199", compare_schema.render_environment_report(report, "json"))
+
+    def test_emit_dba_script_uses_ptype_db_for_role_network_aces(self) -> None:
+        report = {
+            "source": {"environment": "dev", "schema": "APP_DEV"},
+            "target": {"environment": "prod", "schema": "APP_PROD"},
+            "differences": [
+                {
+                    "section": "network-aces",
+                    "name": "api.example.com",
+                    "classification": "missing on target",
+                    "source": {
+                        "host": "api.example.com",
+                        "principal": "APP_ROLE",
+                        "principal_type": "ROLE",
+                        "grant_type": "GRANT",
+                        "inverted_principal": "NO",
+                        "privilege": "connect",
+                    },
+                }
+            ],
+            "blockers": [],
+            "notCompared": [],
+        }
+        script = compare_schema.emit_dba_script(report)
+        self.assertIn("principal_type => XS_ACL.PTYPE_DB", script)
+        self.assertNotIn("PTYPE_ROLE", script)
+
+    def test_run_compare_env_passes_scope_prefixes_to_dba_capture_and_deduplicates_identity_blocker(self) -> None:
+        calls: list[tuple[bool, dict]] = []
+
+        def fake_capture(target, env, sections, run_dir, **kwargs):
+            calls.append((bool(kwargs.get("dba_capture")), dict(kwargs)))
+            return {
+                "environment": env,
+                "schema": target.schema,
+                "identity": {
+                    "db_unique_name": "DB1",
+                    "container_id": "1",
+                    "container_name": "PDB1",
+                    "schema": target.schema,
+                    "current_schema": target.schema,
+                    "edition": "ORA$BASE",
+                },
+                "sections": {},
+            }
+
+        env = {
+            "DB_ENVIRONMENT": "development",
+            "CODE_SQLCL_CONNECTION": "dev_conn",
+            "CODE_SCHEMA": "APP",
+            "CODE_EXPECTED_USER": "APP",
+            "DEV_DBA_SQLCL_CONNECTION": "dev_dba",
+            "STAGING_SQLCL_CONNECTION": "stg_conn",
+            "STAGING_SCHEMA": "APP",
+            "STAGING_EXPECTED_USER": "APP",
+            "TABLES_PREFIXES": "XX_",
+            "CODE_PREFIXES": "PKG_",
+        }
+        with mock.patch.object(compare_schema, "require_sqlcl_26_3", return_value=None):
+            code = compare_schema.main_compare_env(
+                ["--from", "dev", "--to", "staging", "--section", "object-grants", "--format", "json"],
+                environ=env,
+                capture_environment_fn=fake_capture,
+            )
+        self.assertEqual(code, 2)
+        dba_calls = [kw for is_dba, kw in calls if is_dba]
+        self.assertEqual(len(dba_calls), 1)
+        self.assertEqual(dba_calls[0].get("scope_prefixes"), ("XX_", "PKG_"))
 
 
 if __name__ == "__main__":

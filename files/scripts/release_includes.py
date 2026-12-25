@@ -27,16 +27,23 @@ def included_files(text: str) -> list[str]:
 def _target_names(rel_file: str, where: str, argument: str) -> list[str]:
     """The bundle paths an include may mean: beside the file that holds the line, then from the release folder."""
     if argument.startswith('"'):
-        name, _, extra = argument[1:].partition('"')
+        name, sep, extra = argument[1:].partition('"')
+        if not sep:
+            raise ReleaseError(f"{where}: unterminated quoted file name in include")
     else:
-        name, _, extra = argument.partition(" ")
+        parts = argument.split(None, 1)
+        name = parts[0] if parts else ""
+        extra = parts[1] if len(parts) > 1 else ""
     if not name.strip():
         raise ReleaseError(f"{where}: the include names no file")
     if extra.strip():
         raise ReleaseError(f"{where}: arguments after the file name are not supported in an include")
-    path = PurePosixPath(name.strip())
+    stripped = name.strip()
+    path = PurePosixPath(stripped)
     if "\\" in name or ":" in name or path.is_absolute() or ".." in path.parts:
         raise ReleaseError(f"{where}: an include must name a file inside the release folder, with '/' and without '..'")
+    if stripped.endswith("/") or not path.name:
+        raise ReleaseError(f"{where}: the include must name a file, not a directory")
     if not path.suffix:
         path = path.with_name(path.name + ".sql")
     return list(dict.fromkeys(((PurePosixPath(rel_file).parent / path).as_posix(), path.as_posix())))
@@ -84,6 +91,10 @@ def expand(rel_file: str, text: str, read: Callable[[str], str | None], _open: t
             raise ReleaseError(f"{name} starts with a byte order mark (BOM); save the file as UTF-8 without BOM")
         content = expand(name, content.replace("\r\n", "\n").replace("\r", "\n"), read, (*_open, rel_file))
         _check_ends_cleanly(name, content)
-        out += [*lines[copied:line - 1], MARK + name, *content.removesuffix("\n").split("\n")]
+        expanded_lines = content.removesuffix("\n").split("\n")
+        if expanded_lines and expanded_lines[-1].rstrip(" \t").endswith("-"):
+            # SQLcl joins the next line to a command that ends with '-'; an empty line takes that join.
+            expanded_lines.append("")
+        out += [*lines[copied:line - 1], MARK + name, *expanded_lines]
         copied = line
     return "\n".join([*out, *lines[copied:]]) if copied else text

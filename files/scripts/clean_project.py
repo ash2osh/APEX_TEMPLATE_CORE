@@ -23,12 +23,18 @@ from scripts.upgrade_template import (
     CLEANUP_PREFIXES,
     LOCK_NAME,
     UpgradeError,
+    _normalize_source,
     check_project,
     fetch_template,
     load_manifest,
     read_lock_with_hash,
     run_git,
 )
+
+try:
+    from scripts.verify_local import is_original_template
+except ImportError:
+    from scripts.template_drift import is_original_template
 
 DATED_RECORD = re.compile(r"ai_generate/\d{4}-\d{2}-\d{2}/")
 # Folders whose own or changed files may use an inherited test helper or fixture.
@@ -65,7 +71,7 @@ def _names(path: str) -> list[str]:
     pure = PurePosixPath(path)
     if pure.suffix == ".py":
         return [pure.stem]
-    return [pure.name, *([pure.parent.name] if len(pure.parts) > 3 else [])]
+    return [pure.name, *(part for part in pure.parts[2:-1] if part)] if len(pure.parts) > 3 else [pure.name]
 
 
 def _keep_used(project_root: Path, users: list[str], removable: set[str]) -> dict[str, str]:
@@ -127,8 +133,11 @@ def main(argv: list[str] | None = None) -> int:
         if lock_hash is None:
             raise UpgradeError(f"there is no {LOCK_NAME}: run upgrade-template and commit its result first "
                                "(the template repository itself is never cleaned)")
+        manifest = load_manifest(project_root)
+        if is_original_template(project_root, manifest):
+            raise UpgradeError("refusing to clean the original template repository")
         check_project(project_root)
-        source = lock.get("upstream") or load_manifest(project_root)["upstream"]
+        source = _normalize_source(lock.get("upstream") or manifest["upstream"])
         with tempfile.TemporaryDirectory(prefix="apex-template-") as temporary:
             template_root = Path(temporary) / "template"
             fetch_template(source, None, template_root)

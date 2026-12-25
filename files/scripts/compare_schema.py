@@ -1255,7 +1255,7 @@ def emit_dba_script(report: Mapping) -> str:
             source_schema = str(report["source"].get("schema", ""))
             if principal.upper() == source_schema.upper():
                 principal = target_schema
-            principal_types = {"DATABASE": "XS_ACL.PTYPE_DB", "ROLE": "XS_ACL.PTYPE_ROLE"}
+            principal_types = {"DATABASE": "XS_ACL.PTYPE_DB", "ROLE": "XS_ACL.PTYPE_DB"}
             principal_type = principal_types.get(str(row.get("principal_type", "DATABASE")).upper())
             if principal_type is None or str(row.get("grant_type", "GRANT")).upper() != "GRANT":
                 statements.append("-- Manual review required: unsupported or deny network ACE was not emitted.")
@@ -1595,12 +1595,12 @@ def main_compare_env(
     prefixes = []
     for key in ("TABLES_PREFIXES", "CODE_PREFIXES"):
         value = values.get(key, "")
-        if value == "*":
+        if value.strip() in {"*", "%"}:
             prefixes = ["*"]
             break
         prefixes.extend(item.strip() for item in value.split(",") if item.strip())
     # The structure sections are captured only for these names and the objects that belong to their tables.
-    scope_prefixes = () if "*" in prefixes else tuple(dict.fromkeys(item.upper() for item in prefixes))
+    scope_prefixes = () if any(item in {"*", "%"} for item in prefixes) else tuple(dict.fromkeys(item.upper() for item in prefixes))
     capture_options = {"scope_prefixes": scope_prefixes} if scope_prefixes else {}
     try:
         for environment, target in ((args.source, source_target), (args.target, target_target)):
@@ -1615,7 +1615,7 @@ def main_compare_env(
                 try:
                     privileged_target = replace(target, connection=dba_connection)
                     privileged = capture_environment_fn(
-                        privileged_target, environment, dba_sections, run_dir, dba_capture=True,
+                        privileged_target, environment, dba_sections, run_dir, dba_capture=True, **capture_options,
                     )
                     catalog_value = _merge_dba_capture(catalog_value, privileged)
                 except (CatalogError, OSError, RuntimeError) as error:
@@ -1628,23 +1628,6 @@ def main_compare_env(
             dba_connections=dba_available,
             prefixes=tuple(dict.fromkeys(prefixes)),
         )
-        source_identity = catalogs[args.source].get("identity", {})
-        target_identity = catalogs[args.target].get("identity", {})
-        if (
-            isinstance(source_identity, Mapping)
-            and isinstance(target_identity, Mapping)
-            and same_database_scope(source_identity, target_identity)
-        ):
-            report["blockers"].append({
-                "section": "identity",
-                "side": "both",
-                "message": "source and target resolve to the same observed database, container, schema, and edition scope",
-            })
-            report["blockers"].sort(
-                key=lambda item: (item.get("section", ""), item.get("side", ""), item.get("name", ""), item.get("message", "")),
-            )
-            report["readiness"] = "blocked"
-            report["exit_code"] = 2
         if args.emit_dba_script:
             if report["exit_code"] == 2:
                 print("compare-env error: cannot emit a DBA script from a blocked comparison", file=sys.stderr)

@@ -604,6 +604,19 @@ class ReadOnlyQueryGateTests(unittest.TestCase):
         hex_val = b"test_payload".hex().upper()
         self.assertIn(f"HEXTORAW('{hex_val}')", driver)
 
+    def test_inline_view_as_alias_does_not_leak_as_qualifier_and_validates_inner_tokens(self) -> None:
+        from scripts.read_only_query import QueryError, prepare_query
+
+        self.assertIn("FROM (SELECT 1 AS x FROM dual) AS v", prepare_query("SELECT v.x FROM (SELECT 1 AS x FROM dual) AS v"))
+        with self.assertRaises(QueryError):
+            prepare_query("SELECT as.x FROM (SELECT 1 AS x FROM dual) AS v")
+        with self.assertRaises(QueryError):
+            prepare_query("SELECT x FROM (SELECT rogue.col AS x FROM dual)")
+        with self.assertRaises(QueryError):
+            prepare_query("SELECT 1 FROM LATERAL (SELECT 1 FROM dual)")
+        with self.assertRaises(QueryError):
+            prepare_query("SELECT 1 FROM ONLY (dual)")
+
 
 if __name__ == "__main__":
     unittest.main()

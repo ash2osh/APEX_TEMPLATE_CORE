@@ -392,6 +392,16 @@ class BackupDbTriggerSequenceSqlTests(unittest.TestCase):
         self.assertEqual(body("backup_db_long_lines.sql"), body("schema_catalog.sql"))
         self.assertIn("mend_cut_lines(l_ddl_local, p_owner, p_type, p_name)", (ROOT / "scripts" / "schema_catalog.sql").read_text(encoding="utf-8"))
 
+    def test_backup_db_long_lines_handles_type_spec_and_trigger_long_lines(self) -> None:
+        long_lines = (ROOT / "scripts" / "backup_db_long_lines.sql").read_text(encoding="utf-8")
+        self.assertIn("WHEN 'TYPE_SPEC' THEN 'TYPE'", long_lines)
+        self.assertIn("IF '&1' = 'TYPE_SPEC' THEN", long_lines)
+        self.assertIn("ALTER TYPE", long_lines)
+        backup = (ROOT / "scripts" / "backup_db.sql").read_text(encoding="utf-8")
+        self.assertEqual(backup.count("@scripts/backup_db_long_lines.sql TRIGGER "), 2)
+        catalog = (ROOT / "scripts" / "schema_catalog.sql").read_text(encoding="utf-8")
+        self.assertIn("'TYPE BODY', 'TRIGGER'", catalog)
+
 
 if __name__ == "__main__":
     unittest.main()

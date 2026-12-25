@@ -15,8 +15,8 @@ from typing import Any
 
 from .release_state import STATE_SCHEMA_VERSION, write_state
 from .release_base import (
-    ReleaseError, ReleaseUsageError, SCHEMA_VERSION, _DDL_QUALIFIED_IDENT, _SQL_COMMENT_RE, _acquire_release_lock,
-    _parse_bundle_slug, _safe_bundle_dir, _split_ddl_schema_obj, _utc_now,
+    ReleaseError, ReleaseUsageError, SCHEMA_VERSION, _DDL_QUALIFIED_IDENT, _acquire_release_lock,
+    _parse_bundle_slug, _safe_bundle_dir, _split_ddl_schema_obj, _strip_sql_comments, _utc_now,
 )
 from .release_source import _object_text_from_file, compute_source_sha256
 from .release_manifest import (
@@ -138,7 +138,7 @@ _ADOPT_CREATE_RE = re.compile(
 
 def _adopt_drop_create_names(sql_text: str, default_schema: str) -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
     """(dropped, created) object names the step text drops and creates, whatever their type."""
-    cleaned = _SQL_COMMENT_RE.sub(" ", sql_text)
+    cleaned = _strip_sql_comments(sql_text)
     dropped: set[tuple[str, str]] = set()
     created: set[tuple[str, str]] = set()
     for pattern, found in ((_ADOPT_DROP_RE, dropped), (_ADOPT_CREATE_RE, created)):
@@ -244,8 +244,9 @@ def cmd_adopt(
         commit = _git_commit_or_none(repo_root, requested)
 
     targets = {schema: _resolve_schema_target(values, env, schema, operation="migration") for schema in schemas}
+    active_steps = [step for step in steps if step.superseded_by is None]
     failures: list[str] = []
-    items_by_schema = _collect_step_items(steps, targets, schemas, None, failures)
+    items_by_schema = _collect_step_items(active_steps, targets, schemas, None, failures)
     if failures:
         raise ReleaseError("Adopt refused:\n  - " + "\n  - ".join(failures))
 
@@ -285,6 +286,9 @@ def cmd_adopt(
 
     for step in steps:
         if step.section == "verify":
+            continue
+        if step.superseded_by is not None:
+            lines.append(f"  skipped (superseded by {step.superseded_by[0]}/{step.superseded_by[1]}): {step.rel_file}")
             continue
         rel = step.rel_file
         target = targets[step.schema]

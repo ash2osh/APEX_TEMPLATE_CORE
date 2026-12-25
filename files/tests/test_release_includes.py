@@ -38,6 +38,14 @@ class ExpandTests(unittest.TestCase):
         files = {"01-ddl/parts/a.sql": "@b.sql\n", "01-ddl/parts/b.sql": "CREATE TABLE b (id NUMBER);\n"}
         self.assertIn("CREATE TABLE b", self._expand("@parts/a.sql\n", files))
 
+    def test_trailing_hyphen_include_gets_blank_line_separator(self) -> None:
+        files = {"01-ddl/parts/dash.sql": "PROMPT part 1 -\n"}
+        out = self._expand("@parts/dash.sql\nCREATE TABLE t (id NUMBER);\n", files)
+        self.assertEqual(
+            f"{release_includes.MARK}01-ddl/parts/dash.sql\nPROMPT part 1 -\n\nCREATE TABLE t (id NUMBER);\n",
+            out,
+        )
+
     def test_text_that_only_looks_like_an_include_stays(self) -> None:
         for text in ("-- @a.sql\n", "/*\n@a.sql\n*/\n", "PROMPT @a.sql\n", "SELECT 1 FROM t\nSTART WITH id = 1\nCONNECT BY PRIOR id = p;\n",
                      "BEGIN\n  p('\n@a.sql\n');\nEND;\n/\n", "SELECT 1 FROM dual;\n"):
@@ -52,6 +60,8 @@ class ExpandTests(unittest.TestCase):
         for line, reason in (
             ("@missing.sql", "not found"), ("@../other/a.sql", "inside the release folder"), ("@/etc/a.sql", "inside the release folder"),
             ("@C:/a.sql", "inside the release folder"), ("@http://host/a.sql", "inside the release folder"), ("@a\\b.sql", "inside the release folder"),
+            ("@.", "not a directory"), ("@./", "not a directory"), ("@parts/", "not a directory"),
+            ('@"parts/a.sql', "unterminated quoted"), ("@parts/a.sql\targ", "arguments after the file name"),
             ("@loop.sql", "includes itself"), ("@open.sql", "not terminated"), ("@block.sql", "not terminated"), ("@bom.sql", "byte order mark"),
             ("@a.sql one two", "arguments"), ("@", "names no file"), ("@comment.sql", "never closed"),
         ):
@@ -178,6 +188,15 @@ class ReleaseIncludeTests(unittest.TestCase):
         self._part(bundle, "CREATE TABLE edited_later (id NUMBER);\n")
         *_, texts = release_git._load_pinned_prod_bundle(self.root, bundle, "inc-rel", git("rev-parse", "HEAD"))
         self.assertIn("CREATE TABLE inc_a", texts["01-ddl/001.sql"])
+
+    def test_sta_and_star_directives_report_include_errors(self) -> None:
+        from scripts import release_manifest
+
+        for keyword in ("sta", "star"):
+            with self.subTest(keyword=keyword):
+                first, _ = release_manifest._scan_sql_text(f"{keyword} missing.sql\n")
+                self.assertIsNotNone(first)
+                self.assertEqual(first[0], 1)
 
 
 if __name__ == "__main__":

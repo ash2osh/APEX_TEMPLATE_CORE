@@ -584,7 +584,7 @@ def _rename_windows_noreplace(stage_handle: object, destination_parent: object, 
         raise DirectoryInstallError(f"destination path component is invalid: {destination_name!r}")
 
     encoded_name = destination_name.encode("utf-16-le")
-    buffer_size = _WindowsFileRenameInfo.FileName.offset + len(encoded_name)
+    buffer_size = max(ctypes.sizeof(_WindowsFileRenameInfo), _WindowsFileRenameInfo.FileName.offset + len(encoded_name))
     rename_buffer = ctypes.create_string_buffer(buffer_size)
     rename_information = ctypes.cast(rename_buffer, ctypes.POINTER(_WindowsFileRenameInfo)).contents
     rename_information.ReplaceIfExists = 0

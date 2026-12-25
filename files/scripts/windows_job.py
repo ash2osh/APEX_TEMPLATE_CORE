@@ -312,6 +312,7 @@ def _run_bounded(
     if on_start is not None:
         on_start()
     captured = bytearray()
+    reader: threading.Thread | None = None
     try:
         if job is not None:
             try:
@@ -389,6 +390,8 @@ def _run_bounded(
     except BaseException as error:
         if process.poll() is None:
             _terminate_tree(process, job)
+        if reader is not None and reader.is_alive():
+            reader.join(GONE_SECONDS)
         error.sqlcl_output = bytes(captured).decode(encoding, errors)  # type: ignore[attr-defined]
         raise
     finally:

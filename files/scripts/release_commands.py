@@ -503,6 +503,9 @@ def cmd_collect(
             and existing.get("objectType") == object_type
             and existing.get("objectName") == object_name
         ):
+            for link_key in ("supersedes", "supersededBy"):
+                if link_key in existing:
+                    new_entry[link_key] = existing[link_key]
             code_list[idx] = new_entry
             replaced = True
             break

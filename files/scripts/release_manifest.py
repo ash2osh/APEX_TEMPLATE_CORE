@@ -256,7 +256,7 @@ def _matches_pattern(candidate: str, pattern: str) -> bool:
 
 
 _Q_QUOTE_PAIRS = {"[": "]", "{": "}", "(": ")", "<": ">"}
-_START_DIRECTIVE_RE = re.compile(r"(?i)^START[ \t]+(?!(?:WITH\b|[,;)=:<>!+\-*/]))\S+")
+_START_DIRECTIVE_RE = re.compile(r"(?i)^STA(?:R|RT)?[ \t]+(?!(?:WITH\b|[,;)=:<>!+\-*/]))\S+")
 _EXPLICIT_CREATE_OWNER_RE = re.compile(
     rf"(?is)\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:FORCE|NOFORCE|EDITIONABLE|NONEDITIONABLE)\s+)*"
     rf"(PACKAGE\s+BODY|TYPE\s+BODY|PACKAGE|TYPE|VIEW|TRIGGER|PROCEDURE|FUNCTION)\s+"
@@ -280,6 +280,18 @@ def _scan_sql_text(sql_text: str) -> tuple[tuple[int, str] | None, str]:
     directive: tuple[int, str] | None = None
     out: list[str] = []
     at_line_start = True
+    command_lines: set[int] | None = None
+
+    def starts_command(number: int) -> bool:
+        """Whether SQLcl starts a new command on this line, so it is not inside an open statement or block."""
+        nonlocal command_lines
+        if command_lines is None:
+            try:
+                segments = _split_sqlcl_script("release file", text)
+            except ReleaseError:
+                return True  # fail closed; _check_sqlcl_commands refuses the file under its own name
+            command_lines = {line for kind, line, _, _ in segments if kind == "command"}
+        return number in command_lines
 
     while i < n:
         ch = text[i]
@@ -296,7 +308,10 @@ def _scan_sql_text(sql_text: str) -> tuple[tuple[int, str] | None, str]:
                     if directive is None:
                         if rest.startswith("@"):
                             directive = (line_no, rest.split()[0])
-                        elif _START_DIRECTIVE_RE.match(rest):
+                        elif _START_DIRECTIVE_RE.match(rest) and (
+                            # STA and STAR are also ordinary names, such as a column called "star".
+                            rest.split(None, 1)[0].upper() == "START" or starts_command(line_no)
+                        ):
                             directive = (line_no, rest.split(None, 1)[0] + " ...")
             if ch == "\n":
                 out.append("\n")

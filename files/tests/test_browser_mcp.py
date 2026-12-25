@@ -420,6 +420,43 @@ class BrowserMcpTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(json.loads((repo / ".browser-mcp-selection.json").read_text(encoding="utf-8"))['selection'], "firefox")
 
+    def test_dotted_key_conflict_rejected_without_tomllib_and_none_prints_removed(self) -> None:
+        import contextlib
+        import io
+        from scripts import browser_mcp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            codex_path = repo / ".codex" / "config.toml"
+            codex_path.parent.mkdir(parents=True)
+            codex_path.write_text('mcp_servers.chrome-devtools.command = "custom"\n', encoding="utf-8")
+            with self.assertRaises(browser_mcp.SetupError):
+                browser_mcp.render_codex_config(codex_path, "chrome")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, capture_output=True)
+            (repo / ".gitignore").write_text(".mcp.json\n.codex/config.toml\n.browser-mcp-selection.json\n", encoding="utf-8")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(browser_mcp.setup(repo, "chrome"), 0)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(browser_mcp.setup(repo, "none"), 0)
+            text = out.getvalue()
+            self.assertIn("Removed ", text)
+            self.assertNotIn("Updated ", text)
+
+    def test_codex_validation_runs_without_tomllib_on_any_python(self) -> None:
+        """Python 3.10 has no tomllib: the module must fall back to tomli, or skip the parse."""
+        with patch.object(sys, "version_info", (3, 10, 0, "final", 0)):
+            spec = importlib.util.spec_from_file_location("browser_mcp_no_tomllib_test", SCRIPT)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        self.assertIsNone(module.tomllib)
+        with patch.dict(sys.modules, {"tomli": None}):
+            module.validate_codex_config(Path("config.toml"), "[unclosed\n")
+
 
 if __name__ == "__main__":
     unittest.main()

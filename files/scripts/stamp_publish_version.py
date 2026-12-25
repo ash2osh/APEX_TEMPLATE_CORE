@@ -20,6 +20,13 @@ DEFAULT_VERSION = "Release 1.0"
 DEVELOPER_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,29}$")
 VERSION_LINE = re.compile(r"^    version: (.*)$", re.MULTILINE)
 NAME_LINE = re.compile(r"^    name: .*$", re.MULTILINE)
+# A ``` fence opens only where it starts a line or a property value, never inside a quoted value or comment.
+# As in the APEXlang grammar: /* */ comments may precede the key, and the key is a quoted or unquoted identifier.
+FENCE_OPEN = re.compile(
+    r"""[ \t]*(?:/\*(?:[^*]|\*(?!/))*\*/[ \t]*)*"""
+    r"""(?:(?!//|/\*)(?:"(?:\\.|[^"\\])*"|[^{}" \t]+)[ \t]*:[ \t]*)?```"""
+)
+FENCE = re.compile(r"(?<!\\)```")
 PUBLISH_TAG = re.compile(r"\s*\[([A-Z][A-Z0-9_]*)-(\d{4}-\d{2}-\d{2})r(\d{3,})\]$")
 # apex_applications.version is VARCHAR2(255).
 MAX_VERSION_BYTES = 255
@@ -76,18 +83,64 @@ def next_version(current: str, developer: str, publish_date: str) -> str:
     return f"{base} {stamp}" if base else stamp
 
 
+def iter_unfenced_lines(source: str):
+    """Yield (start_offset, end_offset, line_without_newline) for lines outside ``` fences."""
+    fenced = False
+    offset = 0
+    # Only "\n" ends a line: str.splitlines also splits on characters that are legal inside a value.
+    for chunk in source.split("\n"):
+        body = chunk.rstrip("\r")
+        start = offset
+        end = offset + len(body)
+        offset += len(chunk) + 1
+        if fenced:
+            if len(FENCE.findall(body)) % 2 == 1:
+                fenced = False
+            continue
+        opened = FENCE_OPEN.match(body)
+        if opened is not None and len(FENCE.findall(body, opened.end())) % 2 == 0:
+            fenced = True
+            continue
+        yield start, end, body
+
+
+def find_version_lines(source: str) -> list[tuple[int, int, str]]:
+    """Return (start, end, raw_value) for every unfenced application-level `    version: ` line."""
+    matches: list[tuple[int, int, str]] = []
+    for start, end, body in iter_unfenced_lines(source):
+        match = VERSION_LINE.fullmatch(body)
+        if match is not None:
+            matches.append((start, end, match.group(1)))
+    return matches
+
+
+def find_name_line(source: str) -> tuple[int, int] | None:
+    """Return (start, end) for the first unfenced application-level `    name: ` line."""
+    for start, end, body in iter_unfenced_lines(source):
+        if NAME_LINE.fullmatch(body) is not None:
+            return start, end
+    return None
+
+
+def extract_version_raw(source: str) -> str | None:
+    """Return the raw value of the unfenced application-level `    version: ` line, if any."""
+    versions = find_version_lines(source)
+    return versions[0][2] if versions else None
+
+
 def stamp_application(path: Path, developer: str, publish_date: str) -> str:
     source = path.read_text(encoding="utf-8")
-    versions = list(VERSION_LINE.finditer(source))
+    versions = find_version_lines(source)
     if len(versions) > 1:
         raise ValueError(f"{path} has more than one application version line")
     if versions:
-        match = versions[0]
-        current = parse_version(match.group(1))
+        start, end, raw_value = versions[0]
+        current = parse_version(raw_value)
     else:
-        match = NAME_LINE.search(source)
-        if match is None:
+        name_span = find_name_line(source)
+        if name_span is None:
             raise ValueError(f"{path} has no application name line to place the version after")
+        start, end = name_span
         current = DEFAULT_VERSION
 
     updated = next_version(current, developer, publish_date)
@@ -98,9 +151,9 @@ def stamp_application(path: Path, developer: str, publish_date: str) -> str:
 
     line = f"    version: {quote_version(updated)}"
     if versions:
-        source = source[: match.start()] + line + source[match.end():]
+        source = source[:start] + line + source[end:]
     else:
-        source = source[: match.end()] + "\n" + line + source[match.end():]
+        source = source[:end] + "\n" + line + source[end:]
     with path.open("w", encoding="utf-8", newline="\n") as output:
         output.write(source)
     return updated

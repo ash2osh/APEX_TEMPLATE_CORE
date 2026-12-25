@@ -2956,7 +2956,7 @@ class ReleaseBundleTests(unittest.TestCase):
         first = apply_driver.split("PROMPT RELEASE_STEP_START:01-ddl/001-add-col.sql")[1].split(
             "PROMPT RELEASE_STEP_START:")[0]
         self.assertLess(first.index("ALTER TABLE ORDERS ADD (NOTES VARCHAR2(50));"), first.index("Target USER mismatch"))
-        self.assertIn("END;\n/\nCOMMIT;\nPROMPT RELEASE_STEP_END:01-ddl/001-add-col.sql", first)
+        self.assertIn("END;\n/\nCOMMIT;\nSET TERMOUT ON\nSET ECHO OFF\nPROMPT RELEASE_STEP_END:01-ddl/001-add-col.sql", first)
         self.assertNotIn("COMMIT;\nPROMPT RELEASE_STEP_END:02-code/", apply_driver)
 
     def test_failed_run_records_finished_ddl_and_resume_skips_them(self) -> None:
@@ -3262,12 +3262,15 @@ class ReleaseBundleTests(unittest.TestCase):
     def test_termination_signals_become_keyboard_interrupt_during_a_run(self) -> None:
         for signum in (signal.Signals["SIGTERM"], signal.Signals["SIGHUP"]):
             with self.subTest(signal=signum):
-                previous = signal.getsignal(signum)
-                with self.assertRaises(KeyboardInterrupt):
-                    with release._interrupt_on_signals():
-                        os.kill(os.getpid(), signum)
-                        time.sleep(1)
-                self.assertEqual(signal.getsignal(signum), previous)
+                previous = signal.signal(signum, signal.SIG_DFL)
+                try:
+                    with self.assertRaises(KeyboardInterrupt):
+                        with release._interrupt_on_signals():
+                            os.kill(os.getpid(), signum)
+                            time.sleep(1)
+                    self.assertEqual(signal.getsignal(signum), signal.SIG_DFL)
+                finally:
+                    signal.signal(signum, previous)
 
     @unittest.skipIf(os.name == "nt", "POSIX signals")
     def test_an_ignored_signal_stays_ignored(self) -> None:
