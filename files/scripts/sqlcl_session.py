@@ -632,8 +632,12 @@ def run_sqlcl(
     timeout_seconds: float | None = None,
     output_limit_bytes: int | None = None,
     cancel_event: threading.Event | None = None,
+    session: object | None = None,
 ) -> SqlclResult:
-    """Run SQLcl by argv in a private CWD; preserve output for every attempt."""
+    """Run SQLcl by argv in a private CWD; preserve output for every attempt.
+
+    session: the kept sessions of a release (sqlcl_gated.GatedSessions) that may already hold this driver.
+    """
     run_dir = Path(run_dir)
     if ALIAS_RE.fullmatch(target.connection) is None:
         raise SqlclError("configured SQLcl alias contains unsupported characters", run_dir)
@@ -692,13 +696,19 @@ def run_sqlcl(
     completed: subprocess.CompletedProcess | None = None
     reason: str | None = None
     try:
-        completed = _run_pooled(
-            target, resolved_driver, resolved_run,
-            phase=phase, timeout_seconds=effective_timeout, environment=child_environment,
-            output_limit_bytes=output_limit_bytes, cancel_event=cancel_event,
-            deadline=started + effective_timeout,
-            telemetry=dispatch,
-        )
+        if session is not None and str(child_environment.get("SQLCL_PERSISTENT_SESSIONS", "1")) != "0":
+            completed = session.run_driver(  # type: ignore[attr-defined]
+                target.connection, resolved_driver, deadline=started + effective_timeout,
+                timeout_seconds=effective_timeout, environment=child_environment, telemetry=dispatch,
+            )
+        else:
+            completed = _run_pooled(
+                target, resolved_driver, resolved_run,
+                phase=phase, timeout_seconds=effective_timeout, environment=child_environment,
+                output_limit_bytes=output_limit_bytes, cancel_event=cancel_event,
+                deadline=started + effective_timeout,
+                telemetry=dispatch,
+            )
         if completed is None:
             dispatch["mode"] = "one-shot"
             if cancel_event is not None and cancel_event.is_set():

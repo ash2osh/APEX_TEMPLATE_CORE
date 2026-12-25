@@ -6,11 +6,13 @@ Part of `scripts.release`, which re-exports every name here.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from itertools import groupby
 from pathlib import Path
 from typing import Any
@@ -24,10 +26,10 @@ from .release_base import (
     BundleStep, INTERRUPTED_MESSAGE, PreflightResult, ReleaseError, ReleaseUsageError, _acquire_release_lock,
     _parse_bundle_slug, _read_json_object, _safe_bundle_dir, _unique_run_id, _utc_now, _write_json_lf,
 )
-from .release_manifest import _load_env, _resolve_env_file
+from .release_manifest import _load_env, _resolve_env_file, _step_text
 from .release_session import (
     _assert_matching_session_identity, _extract_framed_json, _fetch_schema_objects, _format_source_as_ddl,
-    _run_marked_session, _say, _short_error, _source_text_for_hash, _view_semicolon_outside_comment,
+    _run_marked_session, _say, _short_error, _source_text_for_hash, _sqlcl_child_env, _view_semicolon_outside_comment,
 )
 from .release_git import _git_create_release_tag, _git_head_sha, _verify_prod_git_clean
 from .release_preflight import _plan_lines, _preflight_bundle
@@ -40,6 +42,8 @@ from .release_invalids import (
     _read_post_apply, _recompile_and_check,
 )
 from .release_record import _call_app_deployer, _capture_live_hashes, _invoke_app_deploy, _record_run_state
+from .sqlcl_gated import GatedBatch, GatedSessions, available as sessions_available
+from .sqlcl_session import run_sqlcl
 
 
 @dataclass
@@ -351,22 +355,14 @@ def _apply_one_schema(ctx: RunContext, schema: str) -> None:
     _check_other_schemas(ctx)
 
 
-def _apply_schema_batches(ctx: RunContext, apply_schemas: list[str]) -> None:
-    """Capture baselines, apply consecutive same-schema batches, then check each touched schema."""
-    for schema in apply_schemas:
-        _capture_before_invalids(ctx, schema)
-    _capture_other_schemas(ctx)
-
-    # 4b. Execute strictly by phase (ddl -> code -> ords), grouping consecutive same-schema steps.
-    batch_num = 0
-    run_order = [s for sec in ("ddl", "code", "ords") for s in ctx.steps if s.section == sec]
-    positions = {s.rel_file: i for i, s in enumerate(run_order, 1)}
+def _render_batches(ctx: RunContext) -> list[tuple[str, str, list[BundleStep], str]]:
+    """(section, schema, steps, driver) for each run of consecutive same-schema steps, in run order."""
+    batches: list[tuple[str, str, list[BundleStep], str]] = []
     for section in ("ddl", "code", "ords"):
         phase_steps = [s for s in ctx.steps if s.section == section]
         for batch_schema, batch_iter in groupby(phase_steps, key=lambda s: s.schema):
-            batch_num += 1
             batch_steps = list(batch_iter)
-            driver_sql = _render_batch_apply_driver(
+            batches.append((section, batch_schema, batch_steps, _render_batch_apply_driver(
                 ctx.targets[batch_schema],
                 batch_steps,
                 allow_existing=ctx.allow_existing,
@@ -374,10 +370,34 @@ def _apply_schema_batches(ctx: RunContext, apply_schemas: list[str]) -> None:
                 preflight_con_name=ctx.identities[batch_schema].get("con_name"),
                 patch_sources=ctx.patch_sources_by_schema[batch_schema],
                 step_texts=ctx.pinned_step_texts,
-            )
+            )))
+    return batches
+
+
+def _apply_schema_batches(ctx: RunContext, apply_schemas: list[str]) -> None:
+    """Capture baselines, apply consecutive same-schema batches, then check each touched schema."""
+    for schema in apply_schemas:
+        _capture_before_invalids(ctx, schema)
+    _capture_other_schemas(ctx)
+
+    # 4b. Execute strictly by phase (ddl -> code -> ords), grouping consecutive same-schema steps.
+    run_order = [s for sec in ("ddl", "code", "ords") for s in ctx.steps if s.section == sec]
+    positions = {s.rel_file: i for i, s in enumerate(run_order, 1)}
+    batches = _render_batches(ctx)
+    environment = _sqlcl_child_env(ctx.values) or os.environ
+    gated = [
+        GatedBatch(ctx.targets[schema].connection, driver_sql, "\n".join(_step_text(s, ctx.pinned_step_texts) for s in steps))
+        for _section, schema, steps, driver_sql in batches
+    ]
+    # ASHARIF 2026-12-25: a login that comes back keeps its SQLcl open, so a schema switch costs no new start.
+    # A runner of a test is called as it is.
+    keep_open = ctx.runner is run_sqlcl and sessions_available(environment, gated)
+    with GatedSessions(gated if keep_open else [], ctx.tmp_path / "apply-sessions") as sessions:
+        runner = partial(run_sqlcl, session=sessions) if keep_open else ctx.runner
+        for batch_num, (section, batch_schema, batch_steps, driver_sql) in enumerate(batches, 1):
             ctx.apply_started = True
             batch_output = _run_marked_session(
-                ctx.runner,
+                runner,
                 ctx.targets[batch_schema],
                 ctx.tmp_path / f"apply-{batch_num:02d}-{section}-{batch_schema}",
                 f"release-apply-{section}-{batch_schema}.sql",
