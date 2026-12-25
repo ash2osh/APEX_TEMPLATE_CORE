@@ -35,6 +35,8 @@ Remove-Item -Path Env:MIGRATION_APPLY_TIMEOUT_SECONDS, Env:MIGRATION_CHECK_TIMEO
 # A DBA connection comes only from the file: an inherited value must not reach the caller.
 Remove-Item -Path Env:DEV_DBA_SQLCL_CONNECTION, Env:STAGING_DBA_SQLCL_CONNECTION,
   Env:PROD_DBA_SQLCL_CONNECTION, Env:STAGING_NEUTRALIZE_PRINCIPALS -ErrorAction SilentlyContinue
+# SQLcl's restriction for release files can be switched off in the file only, never by an inherited value.
+Remove-Item -Path Env:SQLCL_RESTRICTED -ErrorAction SilentlyContinue
 # The DEV shorthand comes only from the file too; an inherited value must not reach the caller.
 Remove-Item -Path Env:DEV_SCHEMA, Env:DEV_SQLCL_CONNECTION, Env:DEV_EXPECTED_USER -ErrorAction SilentlyContinue
 $projectEnvRepoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot "..")).Path
@@ -81,6 +83,7 @@ $projectEnvAllowed = @(
   "ORDS_SCHEMA", "ORDS_SQLCL_CONNECTION", "ORDS_EXPECTED_USER",
   "MIGRATION_APPLY_TIMEOUT_SECONDS", "MIGRATION_CHECK_TIMEOUT_SECONDS", "MIGRATION_CHECK_BATCH_BYTES",
   "MIGRATION_PREFLIGHT_INVENTORY_RETRIES", "SQLCL_PERSISTENT_SESSIONS", "SQLCL_POOL_MAX_READERS",
+  "SQLCL_RESTRICTED",
   "DEV_DBA_SQLCL_CONNECTION", "STAGING_DBA_SQLCL_CONNECTION", "PROD_DBA_SQLCL_CONNECTION",
   "STAGING_NEUTRALIZE_PRINCIPALS",
   "DEV_SCHEMA", "DEV_SQLCL_CONNECTION", "DEV_EXPECTED_USER"
@@ -139,6 +142,9 @@ if ($projectEnvSeen.ContainsKey("SQLCL_POOL_MAX_READERS") -or $projectEnvInherit
   if (@("1", "2", "3", "4") -cnotcontains $projectEnvPoolValue) {
     throw "project environment error: SQLCL_POOL_MAX_READERS must be 1, 2, 3 or 4"
   }
+}
+if ($projectEnvSeen.ContainsKey("SQLCL_RESTRICTED") -and (@("0", "1") -cnotcontains $env:SQLCL_RESTRICTED)) {
+  throw "project environment error: SQLCL_RESTRICTED must be 1 (SQLcl runs release files restricted) or 0 (no restriction)"
 }
 
 # DEV shorthand: DEV_SCHEMA, DEV_SQLCL_CONNECTION and DEV_EXPECTED_USER are all or none. A profile

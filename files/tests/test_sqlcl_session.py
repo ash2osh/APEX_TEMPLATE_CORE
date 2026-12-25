@@ -418,9 +418,10 @@ class DriverEpilogueTests(unittest.TestCase):
 
     def test_no_generator_writes_literal_exit_success(self) -> None:
         # Every generated driver ends through driver_epilogue, so a pooled run never ends its SQLcl by
-        # accident. staging-neutralize launches SQLcl once per command and is never pooled.
+        # accident. staging-neutralize launches SQLcl once per command and is never pooled; sqlcl_gated writes
+        # the script of a SQLcl of its own, which must end when its last batch is done.
         scripts = Path(__file__).resolve().parents[1] / "scripts"
-        exempt = {"sqlcl_session.py", "staging_neutralize.py"}
+        exempt = {"sqlcl_session.py", "sqlcl_gated.py", "staging_neutralize.py"}
         offenders = [
             f"{path.name}:{number}"
             for path in sorted(scripts.glob("*.py")) if path.name not in exempt

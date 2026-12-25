@@ -171,7 +171,7 @@ class _GatedProcess:
         with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(render_session(batches, self.word))
         bridge = Path(__file__).with_name("sqlcl_session.sh").resolve(strict=True)
-        restricted = ["restricted"] if sqlcl_session.is_restricted_driver(script) else []
+        restricted = sqlcl_session.restriction_argument(script, environment)
         self.process = subprocess.Popen(
             [bash_command(), bridge.as_posix(), run_dir.as_posix(), alias, script.as_posix(), *restricted],
             cwd=run_dir, env=dict(environment), stdin=subprocess.PIPE, stdout=subprocess.PIPE,

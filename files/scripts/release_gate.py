@@ -419,8 +419,8 @@ def _bundle_gate(
     def _digest(step: BundleStep) -> str | None:
         if step.path not in digests:
             try:
-                digests[step.path] = text_sha256(step.path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError):
+                digests[step.path] = text_sha256(_step_text(step, None))
+            except (OSError, ReleaseError):
                 digests[step.path] = None
         return digests[step.path]
 

@@ -29,7 +29,7 @@ from .release_source import _object_text_from_file, compute_source_sha256, norma
 from .release_fields import parse_features, parse_needs
 from .release_manifest import (
     _check_bundle_contents, _load_and_validate_manifest, _load_env, _resolve_env_file, _resolve_schema_target,
-    _step_text,
+    _step_text, sqlcl_unrestricted,
 )
 from .release_session import _fetch_schema_objects, _source_text_for_hash
 from .release_git import (
@@ -89,7 +89,8 @@ def _preflight_bundle(
         pinned_step_texts = None
     if manifest.get("status") == "deployed":
         raise ReleaseError(f"release bundle '{slug}' is already deployed and locked")
-    _check_bundle_contents(steps, forbidden_patterns, step_texts=pinned_step_texts)
+    unrestricted = sqlcl_unrestricted(values)
+    _check_bundle_contents(steps, forbidden_patterns, step_texts=pinned_step_texts, includes_allowed=unrestricted)
     # ASHARIF 2026-11-30: cross-bundle checks read release.json files only; they run before any database session.
     superseded_steps = [s for s in steps if s.superseded_by is not None]
     gate = _bundle_gate(repo_root, slug, env, manifest, steps)
@@ -98,6 +99,8 @@ def _preflight_bundle(
     needs = parse_needs(manifest, schemas)
     gate.failures.extend(_self_installed_needs(needs, all_steps, pinned_step_texts))
     gate.warnings.extend(_drop_warning(needs, all_steps, pinned_step_texts))
+    if unrestricted:
+        gate.warnings.append("SQLCL_RESTRICTED=0: SQLcl applies the release files without its own command restriction; only the file checks refuse HOST, SPOOL and the like")
     if not parse_features(manifest):
         gate.warnings.append('release.json has no "features": add a short text for each feature this folder holds')
     if gate.failures:

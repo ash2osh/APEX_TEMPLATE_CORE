@@ -251,7 +251,8 @@ def _sqlcl_child_env(values: Mapping[str, str] | None) -> dict[str, str] | None:
     if not values:
         return None
     env = dict(os.environ)
-    for key in ("SQLCL_PERSISTENT_SESSIONS", "SQLCL_POOL_MAX_READERS", "MIGRATION_APPLY_TIMEOUT_SECONDS", "MIGRATION_CHECK_TIMEOUT_SECONDS"):
+    env.pop("SQLCL_RESTRICTED", None)  # only .env may switch the restriction off, never an inherited variable
+    for key in ("SQLCL_RESTRICTED", "SQLCL_PERSISTENT_SESSIONS", "SQLCL_POOL_MAX_READERS", "MIGRATION_APPLY_TIMEOUT_SECONDS", "MIGRATION_CHECK_TIMEOUT_SECONDS"):
         if key in values:
             env[key] = str(values[key])
     return env

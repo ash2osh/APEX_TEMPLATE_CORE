@@ -156,6 +156,15 @@ class BashEnvironmentListTests(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertEqual("0|4\n", result.stdout)
 
+    def test_only_the_project_file_switches_the_sqlcl_restriction_off(self) -> None:
+        for extra, expected in (("", "unset"), ("SQLCL_RESTRICTED=0\n", "0"), ("SQLCL_RESTRICTED=1\n", "1")):
+            with self.subTest(extra=extra):
+                result = load(write_env(self.directory, {}, extra), 'echo "${SQLCL_RESTRICTED-unset}"', overrides={"SQLCL_RESTRICTED": "0"})
+                self.assertEqual((0, expected + "\n"), (result.returncode, result.stdout), result.stderr)
+        result = load(write_env(self.directory, {}, "SQLCL_RESTRICTED=no\n"), "echo LOADED")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("SQLCL_RESTRICTED must be 1", result.stderr)
+
     def test_pool_settings_refuse_values_outside_the_documented_ranges(self) -> None:
         for key, value in (("SQLCL_PERSISTENT_SESSIONS", "2"), ("SQLCL_POOL_MAX_READERS", "0")):
             for source in ("project", "environment"):
@@ -434,6 +443,17 @@ class PowerShellEnvironmentListTests(unittest.TestCase):
             )
             self.assertEqual(0, result.returncode, result.stderr)
             self.assertEqual("0|4", result.stdout.strip())
+
+    def test_only_the_project_file_switches_the_sqlcl_restriction_off(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            for extra, expected in (("", "[]"), ("SQLCL_RESTRICTED=0\n", "[0]"), ("SQLCL_RESTRICTED=1\n", "[1]")):
+                with self.subTest(extra=extra):
+                    result = self.run_probe(write_env(directory, {}, extra), '"[$($env:SQLCL_RESTRICTED)]"', overrides={"SQLCL_RESTRICTED": "0"})
+                    self.assertEqual((0, expected), (result.returncode, result.stdout.strip()), result.stderr)
+            result = self.run_probe(write_env(directory, {}, "SQLCL_RESTRICTED=no\n"), '"LOADED"')
+            self.assertNotEqual(0, result.returncode)
+            self.assertIn("SQLCL_RESTRICTED must be 1", result.stderr)
 
     def test_pool_settings_refuse_values_outside_the_documented_ranges(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

@@ -20,10 +20,10 @@ from .release_base import (
 )
 from .release_source import _object_text_from_file, compute_source_sha256
 from .release_manifest import (
-    _check_bundle_contents, _load_and_validate_manifest, _load_env, _resolve_schema_target, _step_text,
+    _check_bundle_contents, _load_and_validate_manifest, _load_env, _resolve_schema_target, _step_text, sqlcl_unrestricted,
 )
 from .release_session import _fetch_schema_objects, _source_text_for_hash
-from .release_git import _git_cat_file_blob, _git_head_sha, _git_run
+from .release_git import _git_head_sha, _git_run, _step_text_at_commit
 from .release_gate import _bundle_fingerprints, _collect_step_items, _load_env_state
 from .release_commands import _REPORT_HEADER_RE, _REPORT_IDENTITY_RE
 
@@ -75,10 +75,10 @@ def _git_commit_or_none(repo_root: Path, rev: str | None) -> str | None:
     return out if proc.returncode == 0 and out else None
 
 
-def _file_at_commit_problem(repo_root: Path, commit: str, repo_rel: str, text: str) -> str | None:
-    """None when the file at `commit` has the same text as today's file, else why it is not proven."""
+def _file_at_commit_problem(repo_root: Path, commit: str, slug: str, rel_file: str, text: str) -> str | None:
+    """None when the release file at `commit` has the same text as today's file (included files too), else why it is not proven."""
     try:
-        committed = _git_cat_file_blob(repo_root, commit, repo_rel).decode("utf-8", "replace")
+        committed = _step_text_at_commit(repo_root, commit, slug, rel_file)
     except (ReleaseError, OSError, subprocess.SubprocessError):
         return f"file not in Git commit {commit[:12]}"
     if committed.replace("\r\n", "\n") != text.replace("\r\n", "\n"):
@@ -216,7 +216,8 @@ def cmd_adopt(
     manifest, steps, schemas, apps, forbidden = _load_and_validate_manifest(bundle_dir, slug)
     if manifest.get("status") == "deployed":
         raise ReleaseError(f"release bundle '{slug}' is already deployed and locked; nothing to adopt")
-    _check_bundle_contents(steps, forbidden)
+    values = _load_env(repo_root, environ)
+    _check_bundle_contents(steps, forbidden, includes_allowed=sqlcl_unrestricted(values))
     state_rel = f"releases/{slug}/state/{env}.json"
     if _load_env_state(bundle_dir, slug, env) is not None and not replace:
         raise ReleaseError(f"{state_rel} already exists; adopt fills an empty record (use --replace to overwrite it)")
@@ -242,7 +243,6 @@ def cmd_adopt(
     if report is not None or commit_arg is not None:
         commit = _git_commit_or_none(repo_root, requested)
 
-    values = _load_env(repo_root, environ)
     targets = {schema: _resolve_schema_target(values, env, schema, operation="migration") for schema in schemas}
     failures: list[str] = []
     items_by_schema = _collect_step_items(steps, targets, schemas, None, failures)
@@ -322,7 +322,7 @@ def cmd_adopt(
         elif commit is None:
             reason = f"report commit {requested or 'missing'} is not in this repository"
         else:
-            reason = _file_at_commit_problem(repo_root, commit, f"releases/{slug}/{rel}", _step_text(step, None))
+            reason = _file_at_commit_problem(repo_root, commit, slug, rel, _step_text(step, None))
             if reason is None:
                 step_failures: list[str] = []
                 named = _collect_step_items([step], targets, schemas, None, step_failures)

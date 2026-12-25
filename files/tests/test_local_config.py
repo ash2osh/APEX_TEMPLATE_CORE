@@ -97,6 +97,15 @@ class LocalConfigTests(unittest.TestCase):
         self.assertEqual("0", values["SQLCL_PERSISTENT_SESSIONS"])
         self.assertEqual("4", values["SQLCL_POOL_MAX_READERS"])
 
+    def test_only_the_project_file_switches_the_sqlcl_restriction_off(self) -> None:
+        inherited = {"SQLCL_RESTRICTED": "0"}
+        self.assertNotIn("SQLCL_RESTRICTED", read_project_env(self.write_env(VALID_BASE_CONFIG), environ=inherited))
+        for value in ("0", "1"):
+            values = read_project_env(self.write_env(VALID_BASE_CONFIG + f"SQLCL_RESTRICTED={value}\n"), environ=inherited)
+            self.assertEqual(value, values["SQLCL_RESTRICTED"])
+        with self.assertRaisesRegex(ConfigError, "SQLCL_RESTRICTED must be 1"):
+            read_project_env(self.write_env(VALID_BASE_CONFIG + "SQLCL_RESTRICTED=false\n"), environ={})
+
     def test_sqlcl_pool_settings_accept_only_the_documented_ranges(self) -> None:
         cases = (
             ("SQLCL_PERSISTENT_SESSIONS", "2", "must be 1"),

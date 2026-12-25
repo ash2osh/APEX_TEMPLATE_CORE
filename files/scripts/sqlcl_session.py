@@ -225,6 +225,11 @@ def _new_dispatch_evidence(driver: Path, phase: str | None, alias: str) -> dict:
     }
 
 
+def restriction_argument(driver: Path, environment: Mapping[str, str]) -> list[str]:
+    """The bridge argument that starts SQLcl with -R 3: for a driver that asks for it, unless SQLCL_RESTRICTED=0."""
+    return ["restricted"] if is_restricted_driver(driver) and str(environment.get("SQLCL_RESTRICTED", "1")) != "0" else []
+
+
 def is_restricted_driver(driver: Path) -> bool:
     """True when the first line of a generated driver asks SQLcl to run it with its commands restricted."""
     try:
@@ -730,7 +735,7 @@ def run_sqlcl(
                     # C:/dir/file); on Linux and macOS it is the same as str().
                     [
                         bash_command(), bridge.as_posix(), resolved_run.as_posix(), target.connection,
-                        resolved_driver.as_posix(), *(["restricted"] if is_restricted_driver(resolved_driver) else []),
+                        resolved_driver.as_posix(), *restriction_argument(resolved_driver, child_environment),
                     ],
                     cwd=resolved_run,
                     env=child_environment,
