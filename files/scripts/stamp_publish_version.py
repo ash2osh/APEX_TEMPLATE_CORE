@@ -85,16 +85,13 @@ def iter_unfenced_lines(source: str):
         start = offset
         end = offset + len(body)
         offset += len(chunk)
-        stripped = body.lstrip()
-        fence_count = len(re.findall(r"(?<!\\)```", stripped))
+        fence_count = len(re.findall(r"(?<!\\)```", body))
         if fenced:
-            if stripped.startswith("```") or fence_count % 2 == 1:
+            if fence_count % 2 == 1:
                 fenced = False
             continue
-        if stripped.startswith("```"):
-            # An odd count opens a multiline fence; an even count closes on the same line.
-            if fence_count % 2 == 1:
-                fenced = True
+        if fence_count % 2 == 1:
+            fenced = True
             continue
         yield start, end, body
 

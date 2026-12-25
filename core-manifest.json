@@ -431,7 +431,7 @@
     },
     {
       "path": "scripts/stamp_publish_version.py",
-      "sha256": "f3fbb7057d2b4c28badf8cb6c342c4e6ceb7cf8ff87041f8955010e6247fe9aa",
+      "sha256": "f9e05c74cc6e86ef56f98fbb9cf34b03924826523c3ea86653662532bf4fcc4e",
       "executable": false
     },
     {
