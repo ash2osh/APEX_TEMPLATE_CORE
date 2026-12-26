@@ -297,6 +297,32 @@ class TestCleanupPlanning(unittest.TestCase):
         self.assertIsNone(_compare_artifact(saved, current, removed_dependents={key}))
         self.assertIn("dependents changed", _compare_artifact(saved, current))
 
+    def test_constraint_without_an_object_id_is_a_complete_dependent(self) -> None:
+        # Oracle keeps constraints out of ALL_OBJECTS, so a constraint never has an object ID.
+        from scripts.dev_test_cleanup import _validate_artifact
+        from scripts.dev_test_core_types import dependent_records
+        from scripts.schema_catalog import CatalogError, ObjectKey
+
+        key, index = ObjectKey("DEMO", "SYS_C001", "CONSTRAINT"), ObjectKey("DEMO", "SYS_C001", "INDEX")
+        records = dependent_records((index, key), {index: {"object_id": 7}})
+        self.assertEqual([(row["type"], row["objectId"]) for row in records], [("CONSTRAINT", None), ("INDEX", 7)])
+        artifact = {**self.artifact, "dependents": records}
+        prefix = self.artifact["name"].removesuffix("SD_TAB")
+        self.assertEqual(_validate_artifact(self.run, "DEMO", artifact, prefix=prefix)["dependents"], records)
+        with self.assertRaisesRegex(CatalogError, "DEMO.SYS_C001 \\(INDEX\\)"):
+            dependent_records((index, key), {})
+        with self.assertRaisesRegex(ValueError, "incomplete dependent"):
+            _validate_artifact(
+                self.run, "DEMO", {**self.artifact, "dependents": [{**records[1], "objectId": None}]}, prefix=prefix,
+            )
+
+    def test_own_parts_of_a_fixture_do_not_block_its_drop(self) -> None:
+        from scripts.dev_test_cleanup import _has_foreign_dependents
+
+        parts = [{"owner": "DEMO", "name": "P", "type": kind} for kind in ("CONSTRAINT", "INDEX", "TRIGGER", "PACKAGE BODY")]
+        self.assertFalse(_has_foreign_dependents({"dependents": parts}))
+        self.assertTrue(_has_foreign_dependents({"dependents": [*parts, {"owner": "DEMO", "name": "V", "type": "VIEW"}]}))
+
     def test_missing_or_corrupt_inventory_refuses_before_database_read(self) -> None:
         from scripts.dev_test_cleanup import plan_cleanup
 

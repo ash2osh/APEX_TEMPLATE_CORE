@@ -65,7 +65,6 @@ _BASE_ALLOWED_KEYS = frozenset({
     "MIGRATION_APPLY_TIMEOUT_SECONDS",
     "MIGRATION_CHECK_TIMEOUT_SECONDS",
     "MIGRATION_CHECK_BATCH_BYTES",
-    "MIGRATION_PREFLIGHT_INVENTORY_RETRIES",
     "SQLCL_PERSISTENT_SESSIONS",
     "SQLCL_POOL_MAX_READERS",
     "SQLCL_RESTRICTED",
@@ -116,7 +115,6 @@ RE_ALIAS = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 RE_PREFIX_LIST = re.compile(r"^[A-Z][A-Z0-9_$#]*(,[A-Z][A-Z0-9_$#]*)*$")
 RE_APP_ID_LIST = re.compile(r"^[1-9][0-9]{0,17}(,[1-9][0-9]{0,17})*$")
 RE_DEVELOPER_NAME = re.compile(r"^[A-Z][A-Z0-9_]{0,29}$")
-RE_NONNEGATIVE_INTEGER = re.compile(r"^(?:0|[1-9][0-9]*)$")
 
 
 def validate_sqlcl_pool_settings(values: Mapping[str, object]) -> None:
@@ -263,9 +261,6 @@ def read_project_env(path: Path, *, environ: Mapping[str, str] | None = None) ->
         if key not in values or not values[key].strip():
             raise ConfigError(f"{key} is required in {path}")
 
-    retry_key = "MIGRATION_PREFLIGHT_INVENTORY_RETRIES"
-    if retry_key in values and not RE_NONNEGATIVE_INTEGER.fullmatch(values[retry_key]):
-        raise ConfigError(f"{retry_key} must be a non-negative integer")
     validate_sqlcl_pool_settings(values)
 
     # Developer name validation

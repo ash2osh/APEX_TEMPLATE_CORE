@@ -282,6 +282,7 @@ if "RELEASE_RECOMPILE_DONE" in driver:
             if f'"{name}"' in match.group(2):
                 print(f"RELEASE_RECOMPILE_ERROR|{match.group(1)}|{message}")
     env_state["afterInvalids"] = [o for o in env_state.get("afterInvalids", []) if o["objectName"] not in fixes]
+    env_state["codeErrors"] = [e for e in env_state.get("codeErrors", []) if e["objectName"] not in fixes]
     Path(state_path).write_text(json.dumps(state), encoding="utf-8")
     print("RELEASE_RECOMPILE_DONE")
     sys.exit(0)
@@ -3054,6 +3055,18 @@ class ReleaseBundleTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(calls, [])
         self.assertIn("Compilation errors", err)
+
+    def test_run_recompiles_an_object_whose_errors_are_older_than_the_run(self) -> None:
+        # ASHARIF 2026-12-26: seen live. A failed run broke a caller; the next run corrected the package and skipped the
+        # unchanged caller, whose old errors in ALL_ERRORS then kept the recompile from ever happening.
+        errors = [{"objectType": "PACKAGE BODY", "objectName": "CALLER_PKG", "line": 1, "position": 61, "text": "PLS-00302"}]
+        code, _, err, calls = self._run_with_stale("old-error-rel", ["CALLER_PKG"], codeErrors=errors)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(calls), 1)
+        code, _, err, calls = self._run_with_stale("still-error-rel", [], codeErrors=errors)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("CALLER_PKG L1:61: PLS-00302", err)
 
     def test_run_names_only_the_object_types_it_tried_to_recompile(self) -> None:
         # ASHARIF 2026-12-23: an XML SCHEMA the recompile cannot compile is neither "recompiled" nor "still invalid after a recompile"

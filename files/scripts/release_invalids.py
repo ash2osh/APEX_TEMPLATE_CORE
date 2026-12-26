@@ -133,6 +133,18 @@ def _read_post_apply(ctx: RunContext, schema: str, code_steps: Sequence[BundleSt
     return _extract_framed_json(output, "POST_APPLY")
 
 
+def _has_errors_of_this_run(ctx: RunContext, post_payload: Mapping[str, Any]) -> bool:
+    """True when code this run applied has errors, so a recompile cannot help.
+
+    ASHARIF 2026-12-26: a skipped step can still show the errors a failed run gave it; only a recompile clears them.
+    """
+    applied = {(step.object_type, step.object_name) for step in ctx.steps if step.section == "code"}
+    return any(
+        (str(error.get("objectType", "")).upper(), str(error.get("objectName", "")).upper()) in applied
+        for error in post_payload.get("errors") or []
+    )
+
+
 def _recompile_and_check(
     ctx: RunContext, schema: str, post_payload: Mapping[str, Any], code_steps: Sequence[BundleStep]
 ) -> None:
@@ -153,7 +165,7 @@ def _recompile_and_check(
     # Only the types the recompile statements cover are tried; the others are never named as recompiled.
     own = {(step.object_type, step.object_name) for step in code_steps}
     tried = _recompile_targets([*stale, *sorted(item for item in after_set & own if item not in stale)])
-    if tried and not post_payload.get("errors"):
+    if tried and not _has_errors_of_this_run(ctx, post_payload):
         driver_sql = _render_recompile_driver(
             ctx.target_of(schema),
             tried,

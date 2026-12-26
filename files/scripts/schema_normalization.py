@@ -251,7 +251,8 @@ def _canonical_ddl(definition: ObjectDefinition, target_owner: str, *, generated
         owner_mapped = _remove_physical_options(owner_mapped)
     if definition.key.object_type == "TYPE":
         owner_mapped = _remove_type_oid(owner_mapped)
-    if definition.key.object_type == "SEQUENCE":
+    # ASHARIF 2026-12-26: the DDL of a table shows the live position of its identity column the same way.
+    if definition.key.object_type in {"SEQUENCE", "TABLE"}:
         owner_mapped = _strip_start_with(owner_mapped)
     if owner_mapped and owner_mapped[-1].kind == "SYMBOL" and owner_mapped[-1].value == ";":
         owner_mapped.pop()
