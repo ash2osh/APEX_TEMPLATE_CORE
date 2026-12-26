@@ -196,17 +196,17 @@
     },
     {
       "path": "scripts/load_env.ps1",
-      "sha256": "e93127114fd12066b5fde0211a2a3e3aff8bf7da236e45bf048e80ec5886dc96",
+      "sha256": "ac43b85f19f3c1fdd394154d423894ec59a5ca34fa65eebcd9e71f594f417b8c",
       "executable": false
     },
     {
       "path": "scripts/load_env.sh",
-      "sha256": "1d68cb6985395f5a82152ccb64c72a9a68ce49ad5a518a5fe0c1923f152a4e6b",
+      "sha256": "f971557bd541e11c6adedf7780cdf0a66644adc4575790351c7d27e98ece894b",
       "executable": true
     },
     {
       "path": "scripts/local_config.py",
-      "sha256": "afb9631b97e7accb6a5a8678b8eab02c9da8c399c9e727c3544dea0af982923d",
+      "sha256": "03697191ed94193f1a89c22db700a974603011a51189bdb19057ee4032e60a81",
       "executable": false
     },
     {
@@ -771,7 +771,7 @@
     },
     {
       "path": "tests/test_local_config.py",
-      "sha256": "253c4c07a31c2f1d4ef728e72d3b2a9c8e89d9f9203a3aac9da79df2a8989ea9",
+      "sha256": "2b9b6ac4317a2314ed1073185b629091a46d72e0aec735f60a1f1099cc6db7d4",
       "executable": false
     },
     {
