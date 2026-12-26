@@ -822,6 +822,23 @@ def _validate_datatype_columns(rows: Sequence[Mapping[str, Any]], table_name: st
                 raise _ScenarioProblem("FAILED", f"Unexpected {attribute} column attribute in {table_name}.{row['name']}")
 
 
+def dependent_records(
+    children: Sequence[ObjectKey],
+    objects: Mapping[ObjectKey, Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Name the parts of a fixture with their object IDs. A constraint has none: Oracle keeps it out of ALL_OBJECTS."""
+    records = []
+    for child in children:
+        row = objects.get(child)
+        object_id = row.get("object_id") if isinstance(row, Mapping) else None
+        if child.object_type == "CONSTRAINT":
+            object_id = None
+        elif type(object_id) is not int:
+            raise CatalogError(f"dependent identity is incomplete for {child.owner}.{child.name} ({child.object_type})")
+        records.append({"owner": child.owner, "name": child.name, "type": child.object_type, "objectId": object_id})
+    return sorted(records, key=lambda record: (record["owner"], record["name"], record["type"]))
+
+
 def _inventory_object(
     target: Target,
     name: str,
@@ -832,18 +849,7 @@ def _inventory_object(
 ) -> dict[str, Any]:
     key = ObjectKey(target.schema, name, object_type)
     row = inventory.objects.get(key, {})
-    dependents = []
-    for child in definition.dependents:
-        child_row = inventory.objects.get(child)
-        if not isinstance(child_row, Mapping) or type(child_row.get("object_id")) is not int:
-            raise CatalogError(f"dependent identity is incomplete for {child.owner}.{child.name} ({child.object_type})")
-        dependents.append({
-            "owner": child.owner,
-            "name": child.name,
-            "type": child.object_type,
-            "objectId": child_row["object_id"],
-        })
-    dependents.sort(key=lambda child: (child["owner"], child["name"], child["type"], child["objectId"]))
+    dependents = dependent_records(definition.dependents, inventory.objects)
     result = {
         "owner": target.schema,
         "name": name,

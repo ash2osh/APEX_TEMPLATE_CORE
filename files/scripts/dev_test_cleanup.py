@@ -19,6 +19,7 @@ from typing import Any
 from scripts.db_targets import Target, TargetResolutionError, resolve_target
 from scripts.dev_test_bindings import RenderContext
 from scripts.dev_test_core import BUILTIN_SCENARIO_IDS
+from scripts.dev_test_core_types import dependent_records
 from scripts.dev_test_evidence import RunEvidence, append_event, assert_inputs_unchanged, open_run
 from scripts.dev_test_report import save_report, validate_report
 from scripts.dev_test_target import DevTestTargetError, assert_saved_target
@@ -35,6 +36,9 @@ from scripts.sqlcl_session import run_sqlcl
 
 _IDENTIFIER = re.compile(r"[A-Z][A-Z0-9_$#]{0,127}\Z", re.ASCII)
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
+# ASHARIF 2026-12-26: Oracle drops these together with the fixture they belong to; one that appeared after the run is
+# still refused, because the recorded parts must match the live ones.
+_OWN_PARTS = frozenset({"CONSTRAINT", "INDEX", "TRIGGER", "PACKAGE BODY"})
 _DROP_TYPES = frozenset({"TABLE", "VIEW", "PACKAGE", "PROCEDURE", "FUNCTION"})
 _DROP_ORDER = {"VIEW": 0, "PACKAGE": 1, "PROCEDURE": 2, "FUNCTION": 3, "TABLE": 4}
 _IDENT_PART = r'(?:"[A-Z][A-Z0-9_$#]{0,127}"|[A-Z][A-Z0-9_$#]{0,127})'
@@ -680,6 +684,17 @@ def _verify_unrecorded_project_names(
         raise ValueError("an unrecorded project fixture name now exists; refusing to adopt or delete it")
 
 
+def _dependent_id_is_complete(dependent: Mapping[str, Any]) -> bool:
+    object_id = dependent.get("objectId")
+    if dependent["type"] == "CONSTRAINT":
+        return object_id is None
+    return type(object_id) is int and object_id > 0
+
+
+def _has_foreign_dependents(artifact: Mapping[str, Any]) -> bool:
+    return any(part.get("type") not in _OWN_PARTS for part in artifact.get("dependents", []))
+
+
 def _validate_artifact(
     run: RunEvidence,
     schema: str,
@@ -711,8 +726,7 @@ def _validate_artifact(
             or not isinstance(dependent.get("name"), str)
             or not _IDENTIFIER.fullmatch(dependent["name"])
             or not isinstance(dependent.get("type"), str)
-            or type(dependent.get("objectId")) is not int
-            or dependent["objectId"] <= 0
+            or not _dependent_id_is_complete(dependent)
         ):
             raise ValueError(f"fixture {name} has incomplete dependent-object identity")
     if object_type == "PACKAGE":
@@ -888,16 +902,7 @@ def _capture_live_inventory(
         definition = snapshot.objects.get(key)
         if definition is None:
             raise CatalogError(f"current definition is missing for {owner}.{name} ({object_type})")
-        dependents = []
-        for child in definition.dependents:
-            child_row = catalog.objects.get(child)
-            if not isinstance(child_row, Mapping) or type(child_row.get("object_id")) is not int:
-                raise CatalogError(f"current dependent identity is incomplete for {child.owner}.{child.name}")
-            dependents.append({
-                "owner": child.owner, "name": child.name, "type": child.object_type,
-                "objectId": child_row["object_id"],
-            })
-        dependents.sort(key=lambda item: (item["owner"], item["name"], item["type"], item["objectId"]))
+        dependents = dependent_records(definition.dependents, catalog.objects)
         current = {
             "owner": owner,
             "name": name,
@@ -1065,7 +1070,7 @@ def _build_plan(run: RunEvidence, values: Mapping[str, str], runner: Callable) -
                                 item.update({"status": "REFUSED", "reason": "current object identity was not captured"})
                             elif current_item["status"] == "REFUSED":
                                 item.update({"status": "REFUSED", "reason": current_item.get("reason")})
-                            elif artifact.get("dependents"):
+                            elif _has_foreign_dependents(artifact):
                                 item.update({"status": "REFUSED", "reason": "fixture has dependents; cleanup never cascades"})
                             else:
                                 item["status"] = current_item["status"]
